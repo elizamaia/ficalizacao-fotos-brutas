@@ -1,0 +1,669 @@
+# -*- coding: utf-8 -*-
+"""
+Plugin QGIS para Análise de Qualidade de Voo Aerofotogramétrico (Entrada Vetorial - Relatório HTML)
+
+Este algoritmo processa uma camada vetorial de pontos contendo os ângulos de 
+atitude (omega/phi/kappa) e gera um relatório de controle de qualidade formatado em HTML 
+baseado em limites de inclinação (tilt) e deriva (yaw drift).
+
+Cálculos:
+    - Tilt: √(ω² + φ²) - magnitude do vetor de inclinação
+    - Deriva: Cálculo vetorial (Ângulo Duplo) para normalizar inversões de sentido de voo.
+
+Autor: Fiscalização Mapeamento SEI
+Data: 2026
+"""
+
+from qgis.core import (
+    QgsProcessing,
+    QgsProcessingAlgorithm,
+    QgsProcessingParameterFeatureSource,
+    QgsProcessingParameterField,
+    QgsProcessingParameterFileDestination,
+    QgsProcessingParameterNumber,
+    QgsProcessingException
+)
+from qgis.PyQt.QtCore import QCoreApplication
+import pandas as pd
+import numpy as np
+import html
+from datetime import datetime
+
+
+class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
+    """
+    Algoritmo de análise de qualidade de voo para fotogrametria com saída em HTML.
+    """
+
+    # =========================================================================
+    # DEFINIÇÃO DE CONSTANTES DE PARÂMETROS
+    # =========================================================================
+
+    INPUT_LAYER = 'INPUT_LAYER'
+    OUTPUT_REPORT = 'OUTPUT_REPORT'
+
+    COL_ID = 'COL_ID'
+    COL_FAIXA = 'COL_FAIXA'
+    COL_OMEGA = 'COL_OMEGA'
+    COL_PHI = 'COL_PHI'
+    COL_KAPPA = 'COL_KAPPA'
+
+    LIMIT_TILT_PHOTO = 'LIMIT_TILT_PHOTO'
+    LIMIT_TILT_STRIP = 'LIMIT_TILT_STRIP'
+    LIMIT_DERIVA_PHOTO = 'LIMIT_DERIVA_PHOTO'
+    LIMIT_DERIVA_STRIP = 'LIMIT_DERIVA_STRIP'
+
+    # =========================================================================
+    # MÉTODOS OBRIGATÓRIOS DA API QGIS
+    # =========================================================================
+
+    def tr(self, string):
+        """Traduz string usando o sistema de internacionalização do QGIS."""
+        return QCoreApplication.translate('AnaliseQualidadeVooVetor', string)
+
+    def createInstance(self):
+        """Cria uma nova instância do algoritmo."""
+        return AnaliseQualidadeVooVetor()
+
+    def name(self):
+        """Retorna o identificador único do algoritmo."""
+        return 'relatorio_atitude_vetor'
+
+    def displayName(self):
+        """Retorna o nome exibido do algoritmo."""
+        return self.tr('Fotos Brutas - Vetor - Ângulos de Atitude (omega/phi/kappa)')
+
+    def group(self):
+        """Retorna o grupo do algoritmo."""
+        return self.tr('Fiscalização Mapeamento SEI')
+
+    def groupId(self):
+        """Retorna o ID do grupo."""
+        return 'fiscalizacao_sei'
+
+    # =========================================================================
+    # INICIALIZAÇÃO DE PARÂMETROS
+    # =========================================================================
+
+    def initAlgorithm(self, config=None):
+        """
+        Inicializa os parâmetros do algoritmo.
+        """
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                self.INPUT_LAYER,
+                self.tr('Camada Vetorial de Pontos (Centros de Câmera)'),
+                [QgsProcessing.TypeVectorPoint]
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterField(
+                self.COL_ID,
+                self.tr('Campo de Identificação da Foto (Ex: PHOTOID)'),
+                parentLayerParameterName=self.INPUT_LAYER,
+                type=QgsProcessingParameterField.Any
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterField(
+                self.COL_FAIXA,
+                self.tr('Campo de Identificação da Faixa de Voo'),
+                parentLayerParameterName=self.INPUT_LAYER,
+                type=QgsProcessingParameterField.Any
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterField(
+                self.COL_OMEGA,
+                self.tr('Campo do Ângulo OMEGA / ROLL'),
+                parentLayerParameterName=self.INPUT_LAYER,
+                type=QgsProcessingParameterField.Numeric
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterField(
+                self.COL_PHI,
+                self.tr('Campo do Ângulo PHI / PITCH'),
+                parentLayerParameterName=self.INPUT_LAYER,
+                type=QgsProcessingParameterField.Numeric
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterField(
+                self.COL_KAPPA,
+                self.tr('Campo do Ângulo KAPPA / YAW'),
+                parentLayerParameterName=self.INPUT_LAYER,
+                type=QgsProcessingParameterField.Numeric
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.LIMIT_TILT_PHOTO,
+                self.tr('Limite Tilt (Foto)'),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=3.0,
+                minValue=0.1
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.LIMIT_TILT_STRIP,
+                self.tr('Limite Tilt (Média Faixa)'),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=2.0,
+                minValue=0.1
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.LIMIT_DERIVA_PHOTO,
+                self.tr('Limite Deriva (Foto)'),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=3.0,
+                minValue=0.1
+            )
+        )
+
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.LIMIT_DERIVA_STRIP,
+                self.tr('Limite Deriva (Média Faixa)'),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=1.0,
+                minValue=0.1
+            )
+        )
+
+        # Arquivo de Saída em HTML
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                self.OUTPUT_REPORT,
+                self.tr('Salvar Relatório Final em (.html)'),
+                fileFilter='HTML files (*.html)'
+            )
+        )
+
+    # =========================================================================
+    # MÉTODO PRINCIPAL DE PROCESSAMENTO
+    # =========================================================================
+
+    def processAlgorithm(self, parameters, context, feedback):
+        """
+        Executa o algoritmo de análise de qualidade extraindo dados da feição vetorial.
+        """
+        params = self._recuperar_parametros(parameters, context)
+        self._validar_parametros(params, feedback)
+
+        source = self.parameterAsSource(parameters, self.INPUT_LAYER, context)
+        if source is None:
+            raise QgsProcessingException(self.tr("Erro ao carregar a camada de entrada."))
+
+        nome_camada = source.sourceName()
+        total_feicoes = source.featureCount()
+        
+        if total_feicoes == 0:
+            raise QgsProcessingException(self.tr("A camada vetorial selecionada está vazia."))
+
+        try:
+            # 1. Leitura e extração para DataFrame Pandas
+            df = self._extrair_feicoes_para_dataframe(source, params['colunas'], total_feicoes, feedback)
+
+            # 2. Cálculo de métricas
+            df = self._calcular_metricas(df, feedback)
+
+            faixas_vazias = df[df['Faixa'].isna() | (df['Faixa'] == '')]
+            if len(faixas_vazias) > 0:
+                feedback.pushWarning(
+                    self.tr(f"{len(faixas_vazias)} feições com o campo Faixa vazio.")
+                )
+
+            # 3. Análise por Faixa
+            resumo_faixas = df.groupby('Faixa').agg({
+                'tilt_calc': 'mean',
+                'deriva_calc': 'mean'
+            }).reset_index()
+
+            # 4. Validação de Qualidade
+            validacao = self._validar_qualidade(
+                df,
+                resumo_faixas,
+                params['limites']
+            )
+
+            # 5. Geração do Relatório HTML
+            conteudo_html = self._gerar_conteudo_html(
+                nome_camada, total_feicoes, params, df, resumo_faixas, validacao
+            )
+
+            # 6. Escrita no arquivo de saída
+            self._escrever_relatorio(params['arquivo_saida'], conteudo_html)
+
+            feedback.pushInfo(self.tr(f"✓ Processamento concluído. {total_feicoes} feições avaliadas."))
+
+        except Exception as e:
+            feedback.reportError(self.tr(f"Erro inesperado durante o processamento: {str(e)}"))
+            raise QgsProcessingException(self.tr(f"Falha na execução: {str(e)}"))
+
+        return {self.OUTPUT_REPORT: params['arquivo_saida']}
+
+    # =========================================================================
+    # MÉTODOS AUXILIARES
+    # =========================================================================
+
+    def _recuperar_parametros(self, parameters, context):
+        """Organiza os parâmetros do algoritmo em um dicionário."""
+        return {
+            'arquivo_saida': self.parameterAsString(parameters, self.OUTPUT_REPORT, context),
+            'colunas': {
+                'id': self.parameterAsString(parameters, self.COL_ID, context),
+                'faixa': self.parameterAsString(parameters, self.COL_FAIXA, context),
+                'omega': self.parameterAsString(parameters, self.COL_OMEGA, context),
+                'phi': self.parameterAsString(parameters, self.COL_PHI, context),
+                'kappa': self.parameterAsString(parameters, self.COL_KAPPA, context)
+            },
+            'limites': {
+                'tilt_foto': self.parameterAsDouble(parameters, self.LIMIT_TILT_PHOTO, context),
+                'tilt_faixa': self.parameterAsDouble(parameters, self.LIMIT_TILT_STRIP, context),
+                'deriva_foto': self.parameterAsDouble(parameters, self.LIMIT_DERIVA_PHOTO, context),
+                'deriva_faixa': self.parameterAsDouble(parameters, self.LIMIT_DERIVA_STRIP, context)
+            }
+        }
+
+    def _validar_parametros(self, params, feedback):
+        """Valida os limites informados (devem ser positivos)."""
+        for chave, valor in params['limites'].items():
+            if valor <= 0:
+                raise QgsProcessingException(
+                    self.tr(f"O limite '{chave}' deve ser maior que zero.")
+                )
+
+    def _extrair_feicoes_para_dataframe(self, source, colunas, total_feicoes, feedback):
+        """Itera sobre a camada vetorial e constrói um pandas DataFrame."""
+        dados = []
+        step = 100.0 / total_feicoes if total_feicoes > 0 else 0
+
+        for current, feature in enumerate(source.getFeatures()):
+            if feedback.isCanceled():
+                break
+
+            row = {
+                'ID': str(feature[colunas['id']]),
+                'Faixa': str(feature[colunas['faixa']]).strip(),
+                'W': feature[colunas['omega']],
+                'P': feature[colunas['phi']],
+                'K': feature[colunas['kappa']]
+            }
+            dados.append(row)
+            feedback.setProgress(int(current * step * 0.5))
+            
+        df = pd.DataFrame(dados)
+        
+        for col in ['W', 'P', 'K']:
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+            
+        return df
+
+    def _calcular_metricas(self, df, feedback):
+        """Calcula tilt e deriva baseando-se nos atributos extraídos utilizando estatística direcional."""
+        linhas_antes = len(df)
+        df = df.dropna(subset=['W', 'P', 'K'])
+        linhas_depois = len(df)
+
+        if linhas_antes > linhas_depois:
+            feedback.pushWarning(
+                self.tr(f"{linhas_antes - linhas_depois} feições com valores de ângulo nulos foram ignoradas.")
+            )
+
+        df['tilt_calc'] = np.sqrt(df['W']**2 + df['P']**2)
+        
+        k_rad_duplo = np.radians(df['K'] * 2)
+        df['k_x'] = np.cos(k_rad_duplo)
+        df['k_y'] = np.sin(k_rad_duplo)
+
+        media_x = df.groupby('Faixa')['k_x'].transform('mean')
+        media_y = df.groupby('Faixa')['k_y'].transform('mean')
+
+        angulo_medio_rad = np.arctan2(media_y, media_x) / 2.0
+        angulo_medio_graus = np.degrees(angulo_medio_rad) % 180 
+
+        diffs = (df['K'] % 180 - angulo_medio_graus).abs()
+        df['deriva_calc'] = np.where(diffs > 90, 180 - diffs, diffs)
+
+        df = df.drop(columns=['k_x', 'k_y'])
+        return df
+
+    def _validar_qualidade(self, df, resumo_faixas, limites):
+        """Valida as métricas processadas contra os limites fornecidos."""
+        return {
+            'tilt_foto': df[df['tilt_calc'] > limites['tilt_foto']],
+            'deriva_foto': df[df['deriva_calc'] > limites['deriva_foto']],  # Corrigido de 'deriva_calc' para 'deriva_foto'
+            'tilt_faixa': resumo_faixas[resumo_faixas['tilt_calc'] > limites['tilt_faixa']],
+            'deriva_faixa': resumo_faixas[resumo_faixas['deriva_calc'] > limites['deriva_faixa']]
+        }
+
+    def _gerar_conteudo_html(self, nome_camada, total_feicoes, params, df, resumo, validacao):
+        """Formata o relatório final em HTML com estilização moderna."""
+        agora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        limites = params['limites']
+        
+        qtd_tilt_foto_reprov = len(validacao['tilt_foto'])
+        qtd_tilt_faixa_reprov = len(validacao['tilt_faixa'])
+        qtd_deriva_foto_reprov = len(validacao['deriva_foto'])
+        qtd_deriva_faixa_reprov = len(validacao['deriva_faixa'])
+        
+        total_reprovacoes = qtd_tilt_foto_reprov + qtd_tilt_faixa_reprov + qtd_deriva_foto_reprov + qtd_deriva_faixa_reprov
+        aprovado = (total_reprovacoes == 0)
+
+        secoes_detalhes = []
+
+        if qtd_tilt_foto_reprov > 0:
+            linhas_tf = "".join([
+                f"<tr><td><code>{html.escape(str(row['ID']))}</code></td>"
+                f"<td>{html.escape(str(row['Faixa']))}</td>"
+                f"<td><span class='badge badge-warning'>{row['tilt_calc']:.2f}°</span></td></tr>"
+                for _, row in validacao['tilt_foto'].iterrows()
+            ])
+            secoes_detalhes.append(f"""
+            <div class="section-card border-warning">
+                <h3>⚠️ Fotos com Ângulo de Tilt Acima do Limite ({qtd_tilt_foto_reprov} fotos > {limites['tilt_foto']}°)</h3>
+                <table>
+                    <thead><tr><th>ID da Foto</th><th>Faixa</th><th style="width: 140px;">Tilt Calculado</th></tr></thead>
+                    <tbody>{linhas_tf}</tbody>
+                </table>
+            </div>
+            """)
+
+        if qtd_tilt_faixa_reprov > 0:
+            linhas_tfx = "".join([
+                f"<tr><td>{html.escape(str(row['Faixa']))}</td>"
+                f"<td><span class='badge badge-warning'>{row['tilt_calc']:.2f}°</span></td></tr>"
+                for _, row in validacao['tilt_faixa'].iterrows()
+            ])
+            secoes_detalhes.append(f"""
+            <div class="section-card border-warning">
+                <h3>⚠️ Faixas com Tilt Médio Acima do Limite ({qtd_tilt_faixa_reprov} faixas > {limites['tilt_faixa']}°)</h3>
+                <table>
+                    <thead><tr><th>Faixa de Voo</th><th style="width: 160px;">Tilt Médio Calculado</th></tr></thead>
+                    <tbody>{linhas_tfx}</tbody>
+                </table>
+            </div>
+            """)
+
+        if qtd_deriva_foto_reprov > 0:
+            linhas_df = "".join([
+                f"<tr><td><code>{html.escape(str(row['ID']))}</code></td>"
+                f"<td>{html.escape(str(row['Faixa']))}</td>"
+                f"<td><span class='badge badge-danger'>{row['deriva_calc']:.2f}°</span></td></tr>"
+                for _, row in validacao['deriva_foto'].iterrows()
+            ])
+            secoes_detalhes.append(f"""
+            <div class="section-card border-danger">
+                <h3>🚫 Fotos com Deriva (Yaw Drift) Acima do Limite ({qtd_deriva_foto_reprov} fotos > {limites['deriva_foto']}°)</h3>
+                <table>
+                    <thead><tr><th>ID da Foto</th><th>Faixa</th><th style="width: 140px;">Deriva Calculada</th></tr></thead>
+                    <tbody>{linhas_df}</tbody>
+                </table>
+            </div>
+            """)
+
+        if qtd_deriva_faixa_reprov > 0:
+            linhas_dfx = "".join([
+                f"<tr><td>{html.escape(str(row['Faixa']))}</td>"
+                f"<td><span class='badge badge-danger'>{row['deriva_calc']:.2f}°</span></td></tr>"
+                for _, row in validacao['deriva_faixa'].iterrows()
+            ])
+            secoes_detalhes.append(f"""
+            <div class="section-card border-danger">
+                <h3>🚫 Faixas com Deriva Média Acima do Limite ({qtd_deriva_faixa_reprov} faixas > {limites['deriva_faixa']}°)</h3>
+                <table>
+                    <thead><tr><th>Faixa de Voo</th><th style="width: 160px;">Deriva Média Calculada</th></tr></thead>
+                    <tbody>{linhas_dfx}</tbody>
+                </table>
+            </div>
+            """)
+
+        if aprovado:
+            secoes_detalhes.append("""
+            <div class="alert-success">
+                <strong>✓ CONFORMIDADE TOTAL:</strong> Todas as fotos e faixas avaliadas atenderam rigorosamente aos limites de inclinação (tilt) e deriva estabelecidos.
+            </div>
+            """)
+
+        bloco_detalhes = "\n".join(secoes_detalhes)
+
+        return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Relatório de Qualidade de Voo (Atitude)</title>
+    <style>
+        :root {{
+            --primary: #1e3a5f;
+            --bg: #f4f6f9;
+            --card-bg: #ffffff;
+            --text: #2c3e50;
+            --muted: #6c757d;
+            --success: #198754;
+            --warning: #d97706;
+            --danger: #dc3545;
+            --border: #e2e8f0;
+        }}
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            background-color: var(--bg);
+            color: var(--text);
+            line-height: 1.6;
+            padding: 30px 20px;
+        }}
+        .container {{
+            max-width: 1100px;
+            margin: 0 auto;
+        }}
+        .header {{
+            background: linear-gradient(135deg, #1e3a5f 0%, #2b5876 100%);
+            color: #ffffff;
+            padding: 28px 32px;
+            border-radius: 10px;
+            margin-bottom: 24px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+        }}
+        .header h1 {{
+            font-size: 1.5rem;
+            font-weight: 600;
+            margin-bottom: 6px;
+        }}
+        .header p {{
+            font-size: 0.92rem;
+            opacity: 0.9;
+        }}
+        .meta-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 16px;
+            background: var(--card-bg);
+            padding: 20px 24px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            margin-bottom: 24px;
+        }}
+        .meta-item span {{
+            display: block;
+            font-size: 0.78rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--muted);
+            font-weight: 600;
+        }}
+        .meta-item strong {{
+            font-size: 0.98rem;
+            word-break: break-all;
+        }}
+        .kpi-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 16px;
+            margin-bottom: 28px;
+        }}
+        .kpi-card {{
+            background: var(--card-bg);
+            padding: 20px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            text-align: center;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+        }}
+        .kpi-card .value {{
+            font-size: 1.8rem;
+            font-weight: 700;
+            margin-bottom: 4px;
+        }}
+        .kpi-card .label {{
+            font-size: 0.85rem;
+            color: var(--muted);
+            font-weight: 500;
+        }}
+        .kpi-success .value {{ color: var(--success); }}
+        .kpi-warning .value {{ color: var(--warning); }}
+        .kpi-danger .value {{ color: var(--danger); }}
+        .kpi-primary .value {{ color: var(--primary); }}
+
+        .section-card {{
+            background: var(--card-bg);
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            border-left-width: 5px;
+            padding: 22px 24px;
+            margin-bottom: 22px;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+        }}
+        .border-warning {{ border-left-color: var(--warning); }}
+        .border-danger {{ border-left-color: var(--danger); }}
+
+        .section-card h3 {{
+            font-size: 1.1rem;
+            margin-bottom: 14px;
+            color: var(--text);
+        }}
+        table {{
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.9rem;
+        }}
+        th, td {{
+            text-align: left;
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+        }}
+        th {{
+            background-color: #f8fafc;
+            font-weight: 600;
+            color: var(--muted);
+            font-size: 0.82rem;
+            text-transform: uppercase;
+        }}
+        tr:hover td {{ background-color: #f8fafc; }}
+        code {{
+            font-family: Consolas, Monaco, monospace;
+            font-size: 0.85rem;
+            color: #334155;
+            word-break: break-all;
+        }}
+        .badge {{
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+        }}
+        .badge-warning {{ background: #fef3c7; color: #92400e; }}
+        .badge-danger {{ background: #fee2e2; color: #991b1b; }}
+        .alert-success {{
+            background-color: #d1e7dd;
+            color: #0f5132;
+            border: 1px solid #badbcc;
+            padding: 18px 22px;
+            border-radius: 10px;
+            font-size: 1rem;
+        }}
+        .footer {{
+            text-align: center;
+            margin-top: 32px;
+            font-size: 0.82rem;
+            color: var(--muted);
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>Relatório de Controle de Qualidade de Voo (Vetorial)</h1>
+            <p>Análise de Ângulos de Atitude (Omega, Phi, Kappa) • Fiscalização Mapeamento SEI</p>
+        </div>
+
+        <div class="meta-grid">
+            <div class="meta-item">
+                <span>Data de Execução</span>
+                <strong>{agora}</strong>
+            </div>
+            <div class="meta-item">
+                <span>Camada Analisada</span>
+                <strong>{html.escape(nome_camada)}</strong>
+            </div>
+            <div class="meta-item">
+                <span>Total de Feições</span>
+                <strong>{total_feicoes}</strong>
+            </div>
+            <div class="meta-item">
+                <span>Limites (Tilt / Deriva)</span>
+                <strong>Foto: {limites['tilt_foto']}° / {limites['deriva_foto']}°<br>Faixa: {limites['tilt_faixa']}° / {limites['deriva_faixa']}°</strong>
+            </div>
+        </div>
+
+        <div class="kpi-grid">
+            <div class="kpi-card kpi-primary">
+                <div class="value">{len(resumo)}</div>
+                <div class="label">Faixas Distintas</div>
+            </div>
+            <div class="kpi-card { 'kpi-warning' if qtd_tilt_foto_reprov > 0 else 'kpi-success' }">
+                <div class="value">{qtd_tilt_foto_reprov}</div>
+                <div class="label">Fotos com Tilt Inválido</div>
+            </div>
+            <div class="kpi-card { 'kpi-warning' if qtd_tilt_faixa_reprov > 0 else 'kpi-success' }">
+                <div class="value">{qtd_tilt_faixa_reprov}</div>
+                <div class="label">Faixas com Tilt Inválido</div>
+            </div>
+            <div class="kpi-card { 'kpi-danger' if (qtd_deriva_foto_reprov + qtd_deriva_faixa_reprov) > 0 else 'kpi-success' }">
+                <div class="value">{qtd_deriva_foto_reprov + qtd_deriva_faixa_reprov}</div>
+                <div class="label">Irregularidades de Deriva</div>
+            </div>
+        </div>
+
+        {bloco_detalhes}
+
+        <div class="footer">
+            Gerado automaticamente pelo QGIS Processing Toolbox • Algoritmo: relatorio_atitude_vetor
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+    def _escrever_relatorio(self, caminho_saida, conteudo):
+        """Gera o arquivo HTML em disco."""
+        try:
+            with open(caminho_saida, 'w', encoding='utf-8') as f:
+                f.write(conteudo)
+        except IOError as e:
+            raise QgsProcessingException(
+                self.tr(f"Erro de I/O ao tentar escrever o relatório final em '{caminho_saida}': {str(e)}")
+            )
