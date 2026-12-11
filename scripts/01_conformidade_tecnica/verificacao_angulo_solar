@@ -1,0 +1,430 @@
+# -*- coding: utf-8 -*-
+"""
+Script QGIS para Análise de Qualidade do Ângulo Solar por Faixa de Voo (Entrada Vetorial)
+
+Este algoritmo processa uma camada vetorial de pontos de centróides de fotos,
+cruza com um arquivo CSV de horários UTC, calcula a elevação e azimute solar
+e valida se o ângulo solar mínimo de cada faixa atende ao limiar especificado.
+
+Autor: Fiscalização Mapeamento SEI
+Data: 2026
+"""
+
+from datetime import datetime, timedelta, timezone
+import math
+from qgis.core import (
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsProcessing,
+    QgsProcessingAlgorithm,
+    QgsProcessingException,
+    QgsProcessingParameterFeatureSource,
+    QgsProcessingParameterField,
+    QgsProcessingParameterFile,
+    QgsProcessingParameterFileDestination,
+    QgsProcessingParameterNumber,
+    QgsProject,
+)
+from qgis.PyQt.QtCore import QCoreApplication
+import pandas as pd
+
+
+class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
+  """Algoritmo de cálculo e controle de qualidade do ângulo solar por faixa de voo."""
+
+  # =========================================================================
+  # DEFINIÇÃO DE CONSTANTES DE PARÂMETROS
+  # =========================================================================
+  INPUT_LAYER = "INPUT_LAYER"
+  COL_FAIXA = "COL_FAIXA"
+  INPUT_CSV = "INPUT_CSV"
+  LIMIT_SOLAR_MIN = "LIMIT_SOLAR_MIN"
+  OUTPUT_REPORT = "OUTPUT_REPORT"
+
+  def tr(self, string):
+    """Traduz string usando o sistema de internacionalização do QGIS."""
+    return QCoreApplication.translate("FotosBrutasVetorAnguloSolar", string)
+
+  def createInstance(self):
+    """Cria uma nova instância do algoritmo."""
+    return FotosBrutasVetorAnguloSolar()
+
+  def name(self):
+    """Retorna o identificador único do algoritmo."""
+    return "fotos_brutas_vetor_angulo_solar"
+
+  def displayName(self):
+    """Retorna o nome exibido do algoritmo."""
+    return self.tr("Fotos Brutas - Vetor - Ângulo Solar")
+
+  def group(self):
+    """Retorna o grupo do algoritmo."""
+    return self.tr("Fiscalização Mapeamento SEI")
+
+  def groupId(self):
+    """Retorna o ID do grupo."""
+    return "fiscalizacao_sei"
+
+  def initAlgorithm(self, config=None):
+    """Inicializa os parâmetros da ferramenta na interface do QGIS."""
+    self.addParameter(
+        QgsProcessingParameterFeatureSource(
+            self.INPUT_LAYER,
+            self.tr("Camada Vetorial de Pontos (Centróides das Fotos)"),
+            [QgsProcessing.TypeVectorPoint],
+        )
+    )
+
+    self.addParameter(
+        QgsProcessingParameterField(
+            self.COL_FAIXA,
+            self.tr("Campo de Identificação da Faixa (Ex: FAIXA)"),
+            parentLayerParameterName=self.INPUT_LAYER,
+            type=QgsProcessingParameterField.Any,
+        )
+    )
+
+    self.addParameter(
+        QgsProcessingParameterFile(
+            self.INPUT_CSV,
+            self.tr("Arquivo CSV de Horários de Voo (UTC)"),
+            behavior=QgsProcessingParameterFile.File,
+            fileFilter="Arquivos CSV (*.csv)",
+        )
+    )
+
+    # Parâmetro de Limite de Qualidade do Ângulo Solar Mínimo
+    self.addParameter(
+        QgsProcessingParameterNumber(
+            self.LIMIT_SOLAR_MIN,
+            self.tr("Limite Mínimo do Ângulo Solar (Graus)"),
+            type=QgsProcessingParameterNumber.Double,
+            defaultValue=30.0,
+            minValue=0.0,
+            maxValue=90.0,
+        )
+    )
+
+    self.addParameter(
+        QgsProcessingParameterFileDestination(
+            self.OUTPUT_REPORT,
+            self.tr("Salvar Relatório Final em (.txt)"),
+            fileFilter="Arquivos de Texto (*.txt)",
+        )
+    )
+
+  def processAlgorithm(self, parameters, context, feedback):
+    """Executa o cálculo de ângulo solar e validação de qualidade."""
+    params = self._recuperar_parametros(parameters, context)
+
+    source = self.parameterAsSource(parameters, self.INPUT_LAYER, context)
+    if source is None:
+      raise QgsProcessingException(
+          self.tr("Erro ao carregar a camada de centróides.")
+      )
+
+    nome_camada = source.sourceName()
+    total_feicoes = source.featureCount()
+    if total_feicoes == 0:
+      raise QgsProcessingException(
+          self.tr("A camada vetorial selecionada está vazia.")
+      )
+
+    try:
+      df_csv = self._carregar_csv_horarios(params["caminho_csv"])
+      faixas_coords = self._mapear_coordenadas_por_faixa(
+          source, params["campo_faixa"], feedback
+      )
+
+      feedback.pushInfo(
+          f"-> Faixas encontradas na camada vetorial: {list(faixas_coords.keys())[:15]}..."
+      )
+
+      # Processamento e Avaliação de Qualidade
+      resultados_linhas, resumo_status = self._processar_e_validar_faixas(
+          df_csv, faixas_coords, params["limite_solar_min"], feedback
+      )
+
+      # Montar Relatório Final
+      buffer_relatorio = []
+      buffer_relatorio.append(
+          self._criar_cabecalho(params, nome_camada, total_feicoes, resumo_status)
+      )
+      buffer_relatorio.extend(resultados_linhas)
+
+      self._escrever_relatorio(params["arquivo_saida"], buffer_relatorio)
+      feedback.pushInfo(
+          self.tr(
+              f"✓ Processamento concluído. Relatório salvo em:"
+              f" {params['arquivo_saida']}"
+          )
+      )
+    except Exception as e:
+      feedback.reportError(
+          self.tr(f"Erro inesperado durante o processamento: {str(e)}")
+      )
+      raise QgsProcessingException(self.tr(f"Falha na execução: {str(e)}"))
+
+    return {self.OUTPUT_REPORT: params["arquivo_saida"]}
+
+  def _recuperar_parametros(self, parameters, context):
+    """Organiza os parâmetros do algoritmo em um dicionário."""
+    campos = self.parameterAsFields(parameters, self.COL_FAIXA, context)
+    if not campos:
+      raise QgsProcessingException(
+          self.tr("Selecione o campo de identificação da faixa.")
+      )
+    return {
+        "campo_faixa": campos[0],
+        "caminho_csv": self.parameterAsFile(parameters, self.INPUT_CSV, context),
+        "limite_solar_min": self.parameterAsDouble(
+            parameters, self.LIMIT_SOLAR_MIN, context
+        ),
+        "arquivo_saida": self.parameterAsString(
+            parameters, self.OUTPUT_REPORT, context
+        ),
+    }
+
+  def _carregar_csv_horarios(self, caminho_csv):
+    """Lê e normaliza o CSV de horários de voo."""
+    try:
+      df_csv = pd.read_csv(caminho_csv, sep=";", dtype=str)
+    except Exception as e:
+      raise QgsProcessingException(
+          self.tr(f"Erro ao ler o arquivo CSV de horários: {str(e)}")
+      )
+
+    df_csv.columns = [c.strip().lower() for c in df_csv.columns]
+    obrigatorias = {"data", "faixa", "inicio_utc", "fim_utc"}
+    faltantes = obrigatorias - set(df_csv.columns)
+    if faltantes:
+      raise QgsProcessingException(
+          self.tr(
+              "Colunas obrigatórias ausentes no CSV:"
+              f" {', '.join(sorted(faltantes))}"
+          )
+      )
+    return df_csv
+
+  def _parse_datetime_utc(self, data_str, hora_str):
+    """Converte data (DD/MM/YYYY ou YYYY-MM-DD) e hora em datetime UTC."""
+    data_limpa = data_str.strip()
+    hora_limpa = hora_str.strip()
+    formatos = (
+        ("%d/%m/%Y %H:%M:%S", f"{data_limpa} {hora_limpa}"),
+        ("%Y-%m-%d %H:%M:%S", f"{data_limpa} {hora_limpa}"),
+        ("%d/%m/%Y %H:%M", f"{data_limpa} {hora_limpa}"),
+        ("%Y-%m-%d %H:%M", f"{data_limpa} {hora_limpa}"),
+    )
+    for fmt, valor in formatos:
+      try:
+        return datetime.strptime(valor, fmt).replace(tzinfo=timezone.utc)
+      except ValueError:
+        continue
+    raise ValueError(
+        f"Data/hora '{data_limpa} {hora_limpa}' não corresponde a DD/MM/YYYY"
+        " ou YYYY-MM-DD."
+    )
+
+  def _normalizar_faixa(self, valor):
+    """Normaliza o identificador da faixa para string limpa sem '.0' se houver."""
+    if valor is None:
+      return ""
+    val_str = str(valor).strip()
+    if val_str.endswith(".0"):
+      val_str = val_str[:-2]
+    return val_str
+
+  def _mapear_coordenadas_por_faixa(self, source, campo_faixa, feedback):
+    """Extrai uma coordenada de referência em WGS 84 (EPSG:4326) por faixa."""
+    crs_origem = source.sourceCrs()
+    crs_wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+    transformador = QgsCoordinateTransform(
+        crs_origem, crs_wgs84, QgsProject.instance()
+    )
+
+    faixas_coords = {}
+    for feat in source.getFeatures():
+      if feedback.isCanceled():
+        break
+      f_val = self._normalizar_faixa(feat.attribute(campo_faixa))
+      if not f_val or f_val.upper() == "NULL" or f_val in faixas_coords:
+        continue
+      geom = feat.geometry()
+      if geom is None or geom.isEmpty():
+        continue
+      ponto_wgs84 = transformador.transform(geom.centroid().asPoint())
+      faixas_coords[f_val] = (ponto_wgs84.y(), ponto_wgs84.x())
+
+    return faixas_coords
+
+  def _calcular_solar_noaa(self, lat_deg, lon_deg, dt_utc):
+    """Calcula elevação e azimute solar (em graus) para latitude, longitude e UTC."""
+    lat = math.radians(lat_deg)
+    n = dt_utc.timetuple().tm_yday
+    utc_hour = dt_utc.hour + dt_utc.minute / 60.0 + dt_utc.second / 3600.0
+    gamma = 2.0 * math.pi * (n - 1 + (utc_hour - 12.0) / 24.0) / 365.0
+
+    eqtime = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(gamma)
+        - 0.032077 * math.sin(gamma)
+        - 0.014615 * math.cos(2.0 * gamma)
+        - 0.040849 * math.sin(2.0 * gamma)
+    )
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(gamma)
+        + 0.070257 * math.sin(gamma)
+        - 0.006758 * math.cos(2.0 * gamma)
+        + 0.0907 * math.sin(2.0 * gamma)
+        - 0.002697 * math.cos(3.0 * gamma)
+        + 0.00148 * math.sin(3.0 * gamma)
+    )
+
+    tst = (utc_hour * 60.0 + eqtime + 4.0 * lon_deg) % 1440.0
+    solar_hour = tst / 60.0
+    hour_angle = math.radians((solar_hour - 12.0) * 15.0)
+
+    cos_zenith = (
+        math.sin(lat) * math.sin(decl)
+        + math.cos(lat) * math.cos(decl) * math.cos(hour_angle)
+    )
+    cos_zenith = max(-1.0, min(1.0, cos_zenith))
+    zenith = math.acos(cos_zenith)
+    elevation = 90.0 - math.degrees(zenith)
+
+    denom = math.cos(lat) * math.sin(zenith)
+    if abs(denom) < 1e-9:
+      azimuth = 0.0
+    else:
+      cos_az = (math.sin(lat) * math.cos(zenith) - math.sin(decl)) / denom
+      cos_az = max(-1.0, min(1.0, cos_az))
+      azimuth = math.degrees(math.acos(cos_az))
+      if hour_angle > 0:
+        azimuth = 360.0 - azimuth
+
+    return elevation, azimuth
+
+  def _processar_e_validar_faixas(
+      self, df_csv, faixas_coords, limite_min, feedback
+  ):
+    """Calcula ângulos solares, valida contra o limite mínimo e classifica aprovação."""
+    linhas_saida = [
+        "DATA       | FAIXA  | INÍCIO UTC | FIM UTC  | ELEVAÇÃO (MÍN - MÁX)"
+        "  | STATUS QC",
+        "-" * 85,
+    ]
+
+    total = len(df_csv)
+    aprovados = 0
+    reprovados = 0
+
+    for idx, linha in df_csv.iterrows():
+      if feedback.isCanceled():
+        break
+
+      data_str = str(linha["data"]).strip()
+      faixa_str = self._normalizar_faixa(linha["faixa"])
+      inicio_str = str(linha["inicio_utc"]).strip()
+      fim_str = str(linha["fim_utc"]).strip()
+
+      try:
+        t_inicio = self._parse_datetime_utc(data_str, inicio_str)
+        t_fim = self._parse_datetime_utc(data_str, fim_str)
+      except ValueError as err:
+        feedback.pushWarning(
+            self.tr(f"Aviso: Faixa {faixa_str} ignorada: {err}")
+        )
+        continue
+
+      coord = faixas_coords.get(faixa_str)
+      if coord is None:
+        feedback.pushInfo(
+            self.tr(
+                f"Aviso: Faixa '{faixa_str}' (Data: {data_str}) não encontrada"
+                " na camada vetorial."
+            )
+        )
+        continue
+
+      lat_pt, lon_pt = coord
+      elevacoes = []
+      azimutes = []
+
+      atual = t_inicio
+      while atual <= t_fim:
+        el, az = self._calcular_solar_noaa(lat_pt, lon_pt, atual)
+        elevacoes.append(el)
+        azimutes.append(az)
+        atual += timedelta(minutes=1)
+
+      if elevacoes:
+        e_min, e_max = min(elevacoes), max(elevacoes)
+        a_min, a_max = min(azimutes), max(azimutes)
+
+        # Critério de Reprovação: Se o ângulo mínimo da faixa for inferior ao limiar exigido
+        if e_min < limite_min:
+          status = "REPROVADO [ < Limite ]"
+          reprovados += 1
+          feedback.pushWarning(
+              self.tr(
+                  f"[REPROVADO] Data: {data_str} | Faixa {faixa_str} -> Elevação"
+                  f" Mínima de {e_min:.2f}° está abaixo do limite de"
+                  f" {limite_min}°!"
+              )
+          )
+        else:
+          status = "APROVADO"
+          aprovados += 1
+          feedback.pushInfo(
+              self.tr(
+                  f"[APROVADO] Data: {data_str} | Faixa {faixa_str} -> Elevação"
+                  f" Mínima: {e_min:.2f}° (Min exigido: {limite_min}°)"
+              )
+          )
+
+        linhas_saida.append(
+            f"{data_str:<10} | {faixa_str:<6} | {inicio_str:<10} |"
+            f" {fim_str:<8} | {e_min:6.2f}° a {e_max:6.2f}° | {status}"
+        )
+
+      if total > 0:
+        feedback.setProgress(int(((idx + 1) / total) * 100))
+
+    resumo_status = {"aprovados": aprovados, "reprovados": reprovados}
+    return linhas_saida, resumo_status
+
+  def _criar_cabecalho(self, params, nome_camada, total_feicoes, resumo):
+    """Monta o cabeçalho descritivo e o resumo do controle de qualidade."""
+    return "\n".join([
+        "=" * 80,
+        self.tr("RELATÓRIO DE CONTROLE DE QUALIDADE - ÂNGULO SOLAR"),
+        self.tr(f"Data/Hora: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}"),
+        "=" * 80,
+        self.tr("PARÂMETROS E CONFIGURAÇÕES:"),
+        f"  • Camada Analisada: '{nome_camada}'",
+        f"  • Total de Feições Originais: {total_feicoes}",
+        f"  • Campo de Faixa: {params['campo_faixa']}",
+        f"  • Limite Mínimo de Ângulo Solar Exigido: {params['limite_solar_min']}°",
+        f"  • Arquivo CSV de Horários: {params['caminho_csv']}",
+        "",
+        self.tr("RESUMO DA AVALIAÇÃO:"),
+        f"  • Total de Faixas Aprovadas: {resumo['aprovados']}",
+        f"  • Total de Faixas Reprovadas: {resumo['reprovados']}",
+        "=" * 80,
+        "",
+    ])
+
+  def _escrever_relatorio(self, caminho_saida, buffer):
+    """Grava o relatório final em disco."""
+    try:
+      with open(caminho_saida, "w", encoding="utf-8") as f:
+        f.write("\n".join(buffer))
+    except IOError as e:
+      raise QgsProcessingException(
+          self.tr(
+              f"Erro de I/O ao escrever o relatório em '{caminho_saida}':"
+              f" {str(e)}"
+          )
+      )
