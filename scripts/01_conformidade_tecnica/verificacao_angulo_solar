@@ -41,6 +41,10 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
   LIMIT_SOLAR_MIN = "LIMIT_SOLAR_MIN"
   OUTPUT_REPORT = "OUTPUT_REPORT"
 
+  # =========================================================================
+  # MÉTODOS OBRIGATÓRIOS DA API QGIS
+  # =========================================================================
+
   def tr(self, string):
     """Traduz string usando o sistema de internacionalização do QGIS."""
     return QCoreApplication.translate("FotosBrutasVetorAnguloSolar", string)
@@ -64,6 +68,49 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
   def groupId(self):
     """Retorna o ID do grupo."""
     return "fiscalizacao_sei"
+
+  def shortHelpString(self):
+    """Retorna o texto de ajuda exibido no painel lateral direito da janela da ferramenta."""
+    return self.tr(
+        "<h3>Descrição da Ferramenta</h3>"
+        "<p>Calcula o intervalo (mínimo e máximo) da <b>elevação solar</b> e"
+        " verifica se cada faixa foi voada dentro do limite mínimo exigido"
+        " para controle de qualidade aerofotogramétrico.</p>"
+        "<h3>Estrutura Obrigatória do Arquivo CSV</h3>"
+        "<p>O arquivo de horários deve ser salvo no formato <b>CSV separado"
+        " por ponto e vírgula (<code>;</code>)</b> contendo obrigatoriamente"
+        " as 4 colunas abaixo (cabeçalho na primeira linha):</p>"
+        "<ul>"
+        "<li><b>data</b>: Data do voo no formato <code>DD/MM/AAAA</code> (ex:"
+        " <code>15/10/2026</code>) ou <code>AAAA-MM-DD</code> (ex:"
+        " <code>2026-10-15</code>).</li>"
+        "<li><b>faixa</b>: Número ou código identificador da faixa de voo,"
+        " idêntico ao existente na tabela de atributos da camada vetorial (ex:"
+        " <code>612</code>).</li>"
+        "<li><b>inicio_utc</b>: Horário inicial da faixa em <b>UTC</b> no"
+        " formato <code>HH:MM:SS</code> ou <code>HH:MM</code> (ex:"
+        " <code>14:25:00</code>).</li>"
+        "<li><b>fim_utc</b>: Horário final da faixa em <b>UTC</b> no formato"
+        " <code>HH:MM:SS</code> ou <code>HH:MM</code> (ex:"
+        " <code>14:38:00</code>).</li>"
+        "</ul>"
+        "<h4>Exemplo de Conteúdo do CSV:</h4>"
+        "<pre>"
+        "data;faixa;inicio_utc;fim_utc\n"
+        "15/10/2026;612;14:25:00;14:38:00\n"
+        "15/10/2026;613;14:43:00;14:54:00"
+        "</pre>"
+        "<h3>Critério de Avaliação</h3>"
+        "<p>A ferramenta calcula o ângulo de elevação solar minuto a minuto"
+        " entre o início e o fim de cada faixa. Caso a <b>elevação solar"
+        " mínima</b> registrada na faixa seja inferior ao <i>Limite Mínimo do"
+        " Ângulo Solar</i> configurado, a faixa será marcada como"
+        " <b>REPROVADA</b> no relatório final.</p>"
+    )
+
+  # =========================================================================
+  # INICIALIZAÇÃO DE PARÂMETROS
+  # =========================================================================
 
   def initAlgorithm(self, config=None):
     """Inicializa os parâmetros da ferramenta na interface do QGIS."""
@@ -93,7 +140,6 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
         )
     )
 
-    # Parâmetro de Limite de Qualidade do Ângulo Solar Mínimo
     self.addParameter(
         QgsProcessingParameterNumber(
             self.LIMIT_SOLAR_MIN,
@@ -112,6 +158,10 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
             fileFilter="Arquivos de Texto (*.txt)",
         )
     )
+
+  # =========================================================================
+  # MÉTODO PRINCIPAL DE PROCESSAMENTO
+  # =========================================================================
 
   def processAlgorithm(self, parameters, context, feedback):
     """Executa o cálculo de ângulo solar e validação de qualidade."""
@@ -140,12 +190,10 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
           f"-> Faixas encontradas na camada vetorial: {list(faixas_coords.keys())[:15]}..."
       )
 
-      # Processamento e Avaliação de Qualidade
       resultados_linhas, resumo_status = self._processar_e_validar_faixas(
           df_csv, faixas_coords, params["limite_solar_min"], feedback
       )
 
-      # Montar Relatório Final
       buffer_relatorio = []
       buffer_relatorio.append(
           self._criar_cabecalho(params, nome_camada, total_feicoes, resumo_status)
@@ -166,6 +214,10 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
       raise QgsProcessingException(self.tr(f"Falha na execução: {str(e)}"))
 
     return {self.OUTPUT_REPORT: params["arquivo_saida"]}
+
+  # =========================================================================
+  # MÉTODOS AUXILIARES
+  # =========================================================================
 
   def _recuperar_parametros(self, parameters, context):
     """Organiza os parâmetros do algoritmo em um dicionário."""
@@ -361,9 +413,7 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
 
       if elevacoes:
         e_min, e_max = min(elevacoes), max(elevacoes)
-        a_min, a_max = min(azimutes), max(azimutes)
 
-        # Critério de Reprovação: Se o ângulo mínimo da faixa for inferior ao limiar exigido
         if e_min < limite_min:
           status = "REPROVADO [ < Limite ]"
           reprovados += 1
