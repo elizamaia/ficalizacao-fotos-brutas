@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Plugin QGIS para Detecção de Arrasto (Motion Blur) em Fotografias Aéreas Brutas
-com Extração de Keypoints, Leitura por Janela (Big Earth Data) e Laudo Técnico Sobrio.
+com Extração de Keypoints, Leitura por Janela (Big Earth Data) e Laudo Técnico Sóbrio.
 
 Estrutura do Laudo Técnico de Fiscalização:
     1. Parâmetros de Configuração e Metadados da Auditoria
@@ -86,7 +86,7 @@ class DetectorArrastoTakahashi(QgsProcessingAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):
         params = self._recuperar_parametros(parameters, context)
         self._validar_parametros(params, feedback)
-        
+
         gdal.UseExceptions()
 
         lista_arquivos = self._listar_arquivos(params['pasta'], feedback)
@@ -108,7 +108,7 @@ class DetectorArrastoTakahashi(QgsProcessingAlgorithm):
 
             try:
                 eval_final = self._processar_imagem_otimizada(caminho_arquivo)
-                
+
                 if eval_final > params['limiar_critico']:
                     status = "REPROVADO (ARRASTO DETECTADO)"
                     is_inconforme = True
@@ -185,6 +185,16 @@ class DetectorArrastoTakahashi(QgsProcessingAlgorithm):
         valores_crops = []
         tamanho_crop = 512
 
+        gdal_to_np = {
+            gdal.GDT_Byte: np.uint8,
+            gdal.GDT_UInt16: np.uint16,
+            gdal.GDT_Int16: np.int16,
+            gdal.GDT_UInt32: np.uint32,
+            gdal.GDT_Int32: np.int32,
+            gdal.GDT_Float32: np.float32,
+            gdal.GDT_Float64: np.float64,
+        }
+
         try:
             ds = gdal.Open(caminho_foto, gdal.GA_ReadOnly)
             if ds is None:
@@ -192,7 +202,15 @@ class DetectorArrastoTakahashi(QgsProcessingAlgorithm):
 
             largura = ds.RasterXSize
             altura = ds.RasterYSize
-            banda = ds.GetRasterBand(1)
+            num_bandas = ds.RasterCount
+            banda_ref = ds.GetRasterBand(1)
+
+            dtype_np = gdal_to_np.get(banda_ref.DataType)
+            if dtype_np is None:
+                raise TypeError(f"Tipo de dado raster nao suportado: {gdal.GetDataTypeName(banda_ref.DataType)}")
+
+            bandas_leitura = [1, 2, 3] if num_bandas >= 3 else [1]
+            qtd_bandas = len(bandas_leitura)
 
             xs = [int(largura * 0.2), int(largura * 0.5), int(largura * 0.8)]
             ys = [int(altura * 0.2), int(altura * 0.5), int(altura * 0.8)]
@@ -203,13 +221,30 @@ class DetectorArrastoTakahashi(QgsProcessingAlgorithm):
                     y_ini = max(0, y - tamanho_crop // 2)
 
                     if x_ini + tamanho_crop <= largura and y_ini + tamanho_crop <= altura:
-                        crop = banda.ReadAsArray(x_ini, y_ini, tamanho_crop, tamanho_crop)
-                        if crop is not None and crop.shape == (tamanho_crop, tamanho_crop):
+                        raw_bytes = ds.ReadRaster(
+                            xoff=x_ini,
+                            yoff=y_ini,
+                            xsize=tamanho_crop,
+                            ysize=tamanho_crop,
+                            buf_xsize=tamanho_crop,
+                            buf_ysize=tamanho_crop,
+                            buf_type=banda_ref.DataType,
+                            band_list=bandas_leitura
+                        )
+
+                        if raw_bytes is not None:
+                            arr = np.frombuffer(raw_bytes, dtype=dtype_np)
+                            if qtd_bandas == 3:
+                                arr_3d = arr.reshape((3, tamanho_crop, tamanho_crop)).astype(np.float32)
+                                crop = 0.299 * arr_3d[0] + 0.587 * arr_3d[1] + 0.114 * arr_3d[2]
+                            else:
+                                crop = arr.reshape((tamanho_crop, tamanho_crop))
+
                             val = self._calcular_takahashi_crop(crop)
                             valores_crops.append(val)
 
         finally:
-            banda = None
+            banda_ref = None
             ds = None
 
         if not valores_crops:
