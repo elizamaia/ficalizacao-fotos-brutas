@@ -3,8 +3,9 @@
 Script QGIS para Análise de Qualidade do Ângulo Solar por Faixa de Voo (Entrada Vetorial)
 
 Este algoritmo processa uma camada vetorial de pontos de centróides de fotos,
-cruza com um arquivo CSV de horários UTC, calcula a elevação e azimute solar
-e valida se o ângulo solar mínimo de cada faixa atende ao limiar especificado.
+cruza com um arquivo CSV de horários (em hora local ou UTC, conforme offset configurado),
+calcula a elevação e azimute solar e valida se o ângulo solar mínimo de cada faixa
+atende ao limiar especificado, destacando no resumo os dias com faixas reprovadas.
 
 Autor: Fiscalização Mapeamento SEI
 Data: 2026
@@ -38,6 +39,7 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
   INPUT_LAYER = "INPUT_LAYER"
   COL_FAIXA = "COL_FAIXA"
   INPUT_CSV = "INPUT_CSV"
+  UTC_OFFSET = "UTC_OFFSET"
   LIMIT_SOLAR_MIN = "LIMIT_SOLAR_MIN"
   OUTPUT_REPORT = "OUTPUT_REPORT"
 
@@ -76,6 +78,11 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
         "<p>Calcula o intervalo (mínimo e máximo) da <b>elevação solar</b> e"
         " verifica se cada faixa foi voada dentro do limite mínimo exigido"
         " para controle de qualidade aerofotogramétrico.</p>"
+        "<h3>Fuso Horário do CSV</h3>"
+        "<p>Por padrão, o parâmetro <b>Fuso Horário do CSV (Offset UTC)</b>"
+        " está configurado como <code>-3.0</code> (horário local da Bahia /"
+        " Brasília, UTC-3). Caso os horários do relatório estejam em UTC puro,"
+        " altere este valor para <code>0.0</code>.</p>"
         "<h3>Estrutura Obrigatória do Arquivo CSV</h3>"
         "<p>O arquivo de horários deve ser salvo no formato <b>CSV separado"
         " por ponto e vírgula (<code>;</code>)</b> contendo obrigatoriamente"
@@ -87,25 +94,26 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
         "<li><b>faixa</b>: Número ou código identificador da faixa de voo,"
         " idêntico ao existente na tabela de atributos da camada vetorial (ex:"
         " <code>612</code>).</li>"
-        "<li><b>inicio_utc</b>: Horário inicial da faixa em <b>UTC</b> no"
-        " formato <code>HH:MM:SS</code> ou <code>HH:MM</code> (ex:"
+        "<li><b>inicio</b> (ou <b>inicio_utc</b>): Horário inicial da faixa"
+        " no formato <code>HH:MM:SS</code> ou <code>HH:MM</code> (ex:"
         " <code>14:25:00</code>).</li>"
-        "<li><b>fim_utc</b>: Horário final da faixa em <b>UTC</b> no formato"
+        "<li><b>fim</b> (ou <b>fim_utc</b>): Horário final da faixa no formato"
         " <code>HH:MM:SS</code> ou <code>HH:MM</code> (ex:"
         " <code>14:38:00</code>).</li>"
         "</ul>"
         "<h4>Exemplo de Conteúdo do CSV:</h4>"
         "<pre>"
-        "data;faixa;inicio_utc;fim_utc\n"
+        "data;faixa;inicio;fim\n"
         "15/10/2026;612;14:25:00;14:38:00\n"
         "15/10/2026;613;14:43:00;14:54:00"
         "</pre>"
         "<h3>Critério de Avaliação</h3>"
-        "<p>A ferramenta calcula o ângulo de elevação solar minuto a minuto"
-        " entre o início e o fim de cada faixa. Caso a <b>elevação solar"
-        " mínima</b> registrada na faixa seja inferior ao <i>Limite Mínimo do"
-        " Ângulo Solar</i> configurado, a faixa será marcada como"
-        " <b>REPROVADA</b> no relatório final.</p>"
+        "<p>A ferramenta converte os horários locais para UTC conforme o"
+        " fuso informado e calcula a elevação solar minuto a minuto entre o"
+        " início e o fim de cada faixa. Caso a <b>elevação solar mínima</b>"
+        " registrada na faixa seja inferior ao <i>Limite Mínimo do Ângulo"
+        " Solar</i> configurado, a faixa será marcada como <b>REPROVADA</b> e"
+        " o respectivo dia será destacado no resumo inicial do relatório.</p>"
     )
 
   # =========================================================================
@@ -134,9 +142,20 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
     self.addParameter(
         QgsProcessingParameterFile(
             self.INPUT_CSV,
-            self.tr("Arquivo CSV de Horários de Voo (UTC)"),
+            self.tr("Arquivo CSV de Horários de Voo"),
             behavior=QgsProcessingParameterFile.File,
             fileFilter="Arquivos CSV (*.csv)",
+        )
+    )
+
+    self.addParameter(
+        QgsProcessingParameterNumber(
+            self.UTC_OFFSET,
+            self.tr("Fuso Horário do CSV (Offset UTC, ex: -3 para Horário Local BA/BSB)"),
+            type=QgsProcessingParameterNumber.Double,
+            defaultValue=-3.0,
+            minValue=-12.0,
+            maxValue=14.0,
         )
     )
 
@@ -181,7 +200,9 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
       )
 
     try:
-      df_csv = self._carregar_csv_horarios(params["caminho_csv"])
+      df_csv, col_inicio, col_fim = self._carregar_csv_horarios(
+          params["caminho_csv"]
+      )
       faixas_coords = self._mapear_coordenadas_por_faixa(
           source, params["campo_faixa"], feedback
       )
@@ -191,7 +212,13 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
       )
 
       resultados_linhas, resumo_status = self._processar_e_validar_faixas(
-          df_csv, faixas_coords, params["limite_solar_min"], feedback
+          df_csv,
+          col_inicio,
+          col_fim,
+          faixas_coords,
+          params["utc_offset"],
+          params["limite_solar_min"],
+          feedback,
       )
 
       buffer_relatorio = []
@@ -229,6 +256,9 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
     return {
         "campo_faixa": campos[0],
         "caminho_csv": self.parameterAsFile(parameters, self.INPUT_CSV, context),
+        "utc_offset": self.parameterAsDouble(
+            parameters, self.UTC_OFFSET, context
+        ),
         "limite_solar_min": self.parameterAsDouble(
             parameters, self.LIMIT_SOLAR_MIN, context
         ),
@@ -238,7 +268,7 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
     }
 
   def _carregar_csv_horarios(self, caminho_csv):
-    """Lê e normaliza o CSV de horários de voo."""
+    """Lê e normaliza o CSV de horários de voo, aceitando colunas 'inicio'/'inicio_utc' e 'fim'/'fim_utc'."""
     try:
       df_csv = pd.read_csv(caminho_csv, sep=";", dtype=str)
     except Exception as e:
@@ -247,19 +277,34 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
       )
 
     df_csv.columns = [c.strip().lower() for c in df_csv.columns]
-    obrigatorias = {"data", "faixa", "inicio_utc", "fim_utc"}
-    faltantes = obrigatorias - set(df_csv.columns)
-    if faltantes:
+    cols = set(df_csv.columns)
+
+    if "data" not in cols or "faixa" not in cols:
+      raise QgsProcessingException(
+          self.tr("Colunas 'data' e 'faixa' são obrigatórias no CSV.")
+      )
+
+    col_inicio = (
+        "inicio"
+        if "inicio" in cols
+        else ("inicio_utc" if "inicio_utc" in cols else None)
+    )
+    col_fim = (
+        "fim" if "fim" in cols else ("fim_utc" if "fim_utc" in cols else None)
+    )
+
+    if col_inicio is None or col_fim is None:
       raise QgsProcessingException(
           self.tr(
-              "Colunas obrigatórias ausentes no CSV:"
-              f" {', '.join(sorted(faltantes))}"
+              "Colunas de horário ausentes no CSV. Use 'inicio' e 'fim' (ou"
+              " 'inicio_utc' e 'fim_utc')."
           )
       )
-    return df_csv
 
-  def _parse_datetime_utc(self, data_str, hora_str):
-    """Converte data (DD/MM/YYYY ou YYYY-MM-DD) e hora em datetime UTC."""
+    return df_csv, col_inicio, col_fim
+
+  def _parse_datetime_para_utc(self, data_str, hora_str, utc_offset):
+    """Converte data e hora local (com offset UTC) para datetime em UTC."""
     data_limpa = data_str.strip()
     hora_limpa = hora_str.strip()
     formatos = (
@@ -270,7 +315,11 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
     )
     for fmt, valor in formatos:
       try:
-        return datetime.strptime(valor, fmt).replace(tzinfo=timezone.utc)
+        dt_local = datetime.strptime(valor, fmt)
+        dt_utc = (dt_local - timedelta(hours=utc_offset)).replace(
+            tzinfo=timezone.utc
+        )
+        return dt_utc, dt_local.strftime("%d/%m/%Y")
       except ValueError:
         continue
     raise ValueError(
@@ -359,18 +408,30 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
     return elevation, azimuth
 
   def _processar_e_validar_faixas(
-      self, df_csv, faixas_coords, limite_min, feedback
+      self,
+      df_csv,
+      col_inicio,
+      col_fim,
+      faixas_coords,
+      utc_offset,
+      limite_min,
+      feedback,
   ):
-    """Calcula ângulos solares, valida contra o limite mínimo e classifica aprovação."""
+    """Calcula ângulos solares, valida contra o limite mínimo e agrupa resumo por dia."""
+    fuso_label = f"UTC{utc_offset:+.1f}".replace(".0", "")
     linhas_saida = [
-        "DATA       | FAIXA  | INÍCIO UTC | FIM UTC  | ELEVAÇÃO (MÍN - MÁX)"
-        "  | STATUS QC",
-        "-" * 85,
+        f"DATA       | FAIXA  | INÍCIO ({fuso_label}) | FIM ({fuso_label})  |"
+        " ELEVAÇÃO (MÍN - MÁX)  | STATUS QC",
+        "-" * 92,
     ]
 
     total = len(df_csv)
     aprovados = 0
     reprovados = 0
+
+    # Estrutura para consolidar resultados por data:
+    # { 'DD/MM/YYYY': {'elevacoes': [...], 'tem_reprovacao': bool, 'faixas_reprovadas': [...]} }
+    dados_por_dia = {}
 
     for idx, linha in df_csv.iterrows():
       if feedback.isCanceled():
@@ -378,12 +439,16 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
 
       data_str = str(linha["data"]).strip()
       faixa_str = self._normalizar_faixa(linha["faixa"])
-      inicio_str = str(linha["inicio_utc"]).strip()
-      fim_str = str(linha["fim_utc"]).strip()
+      inicio_str = str(linha[col_inicio]).strip()
+      fim_str = str(linha[col_fim]).strip()
 
       try:
-        t_inicio = self._parse_datetime_utc(data_str, inicio_str)
-        t_fim = self._parse_datetime_utc(data_str, fim_str)
+        t_inicio, data_padrao = self._parse_datetime_para_utc(
+            data_str, inicio_str, utc_offset
+        )
+        t_fim, _ = self._parse_datetime_para_utc(
+            data_str, fim_str, utc_offset
+        )
       except ValueError as err:
         feedback.pushWarning(
             self.tr(f"Aviso: Faixa {faixa_str} ignorada: {err}")
@@ -394,7 +459,7 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
       if coord is None:
         feedback.pushInfo(
             self.tr(
-                f"Aviso: Faixa '{faixa_str}' (Data: {data_str}) não encontrada"
+                f"Aviso: Faixa '{faixa_str}' (Data: {data_padrao}) não encontrada"
                 " na camada vetorial."
             )
         )
@@ -402,25 +467,33 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
 
       lat_pt, lon_pt = coord
       elevacoes = []
-      azimutes = []
 
       atual = t_inicio
       while atual <= t_fim:
-        el, az = self._calcular_solar_noaa(lat_pt, lon_pt, atual)
+        el, _ = self._calcular_solar_noaa(lat_pt, lon_pt, atual)
         elevacoes.append(el)
-        azimutes.append(az)
         atual += timedelta(minutes=1)
 
       if elevacoes:
         e_min, e_max = min(elevacoes), max(elevacoes)
 
+        if data_padrao not in dados_por_dia:
+          dados_por_dia[data_padrao] = {
+              "elevacoes": [],
+              "tem_reprovacao": False,
+              "faixas_reprovadas": [],
+          }
+        dados_por_dia[data_padrao]["elevacoes"].extend(elevacoes)
+
         if e_min < limite_min:
           status = "REPROVADO [ < Limite ]"
           reprovados += 1
+          dados_por_dia[data_padrao]["tem_reprovacao"] = True
+          dados_por_dia[data_padrao]["faixas_reprovadas"].append(faixa_str)
           feedback.pushWarning(
               self.tr(
-                  f"[REPROVADO] Data: {data_str} | Faixa {faixa_str} -> Elevação"
-                  f" Mínima de {e_min:.2f}° está abaixo do limite de"
+                  f"[REPROVADO] Data: {data_padrao} | Faixa {faixa_str} ->"
+                  f" Elevação Mínima de {e_min:.2f}° está abaixo do limite de"
                   f" {limite_min}°!"
               )
           )
@@ -429,25 +502,30 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
           aprovados += 1
           feedback.pushInfo(
               self.tr(
-                  f"[APROVADO] Data: {data_str} | Faixa {faixa_str} -> Elevação"
-                  f" Mínima: {e_min:.2f}° (Min exigido: {limite_min}°)"
+                  f"[APROVADO] Data: {data_padrao} | Faixa {faixa_str} ->"
+                  f" Elevação Mínima: {e_min:.2f}° (Min exigido: {limite_min}°)"
               )
           )
 
         linhas_saida.append(
-            f"{data_str:<10} | {faixa_str:<6} | {inicio_str:<10} |"
-            f" {fim_str:<8} | {e_min:6.2f}° a {e_max:6.2f}° | {status}"
+            f"{data_padrao:<10} | {faixa_str:<6} | {inicio_str:<12} |"
+            f" {fim_str:<10} | {e_min:6.2f}° a {e_max:6.2f}° | {status}"
         )
 
       if total > 0:
         feedback.setProgress(int(((idx + 1) / total) * 100))
 
-    resumo_status = {"aprovados": aprovados, "reprovados": reprovados}
+    resumo_status = {
+        "aprovados": aprovados,
+        "reprovados": reprovados,
+        "dados_por_dia": dados_por_dia,
+    }
     return linhas_saida, resumo_status
 
   def _criar_cabecalho(self, params, nome_camada, total_feicoes, resumo):
-    """Monta o cabeçalho descritivo e o resumo do controle de qualidade."""
-    return "\n".join([
+    """Monta o cabeçalho descritivo, o resumo geral e os dias com faixas reprovadas."""
+    fuso_str = f"UTC{params['utc_offset']:+.1f}".replace(".0", "")
+    linhas = [
         "=" * 80,
         self.tr("RELATÓRIO DE CONTROLE DE QUALIDADE - ÂNGULO SOLAR"),
         self.tr(f"Data/Hora: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}"),
@@ -456,15 +534,43 @@ class FotosBrutasVetorAnguloSolar(QgsProcessingAlgorithm):
         f"  • Camada Analisada: '{nome_camada}'",
         f"  • Total de Feições Originais: {total_feicoes}",
         f"  • Campo de Faixa: {params['campo_faixa']}",
+        f"  • Fuso Horário do CSV: {fuso_str}",
         f"  • Limite Mínimo de Ângulo Solar Exigido: {params['limite_solar_min']}°",
         f"  • Arquivo CSV de Horários: {params['caminho_csv']}",
         "",
         self.tr("RESUMO DA AVALIAÇÃO:"),
         f"  • Total de Faixas Aprovadas: {resumo['aprovados']}",
         f"  • Total de Faixas Reprovadas: {resumo['reprovados']}",
+        "",
+        self.tr("DIAS COM FAIXAS REPROVADAS (INTERVALO DE ÂNGULO SOLAR NO DIA):"),
+    ]
+
+    dias_reprovados = [
+        (data_dia, info)
+        for data_dia, info in resumo["dados_por_dia"].items()
+        if info["tem_reprovacao"]
+    ]
+
+    if dias_reprovados:
+      for data_dia, info in dias_reprovados:
+        ang_max = f"{max(info['elevacoes']):.2f}".replace(".", ",")
+        ang_min = f"{min(info['elevacoes']):.2f}".replace(".", ",")
+        faixas_rep = ", ".join(dict.fromkeys(info["faixas_reprovadas"]))
+        linhas.append(
+            f"  • Dia {data_dia}: ângulo solar entre {ang_max}º e {ang_min}º"
+            f" (Faixas reprovadas: {faixas_rep})"
+        )
+    else:
+      linhas.append(
+          "  • Nenhum dia apresentou faixas abaixo do ângulo solar mínimo"
+          " exigido."
+      )
+
+    linhas.extend([
         "=" * 80,
         "",
     ])
+    return "\n".join(linhas)
 
   def _escrever_relatorio(self, caminho_saida, buffer):
     """Grava o relatório final em disco."""
