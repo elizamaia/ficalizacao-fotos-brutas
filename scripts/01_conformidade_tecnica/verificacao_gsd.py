@@ -29,7 +29,8 @@ from qgis.core import (
     QgsFields,
     QgsFeatureSink,
     QgsFeature,
-    QgsPointXY
+    QgsPointXY,
+    QgsCoordinateTransform
 )
 from qgis.PyQt.QtCore import QCoreApplication, QVariant
 from datetime import datetime
@@ -116,12 +117,28 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
 
         # Configuração do provedor do raster para extração de valores
         raster_provider = raster_layer.dataProvider()
+
+        # Transformador de SRC (caso vetor e raster estejam em projeções diferentes)
+        transformador_src = None
+        if vector_layer.crs() != raster_layer.crs():
+            transformador_src = QgsCoordinateTransform(
+                vector_layer.crs(),
+                raster_layer.crs(),
+                context.transformContext()
+            )
+            feedback.pushInfo(
+                f"Aviso: Reprojetando coordenadas dos pontos de {vector_layer.crs().authid()} "
+                f"para {raster_layer.crs().authid()} durante a amostragem do MDT."
+            )
         
-        # Preparação dos campos de saída
+        # Preparação dos campos de saída (evitando conflito com campo 'fid' do GeoPackage)
         in_fields = vector_layer.fields()
         out_fields = QgsFields()
         for field in in_fields:
-            out_fields.append(field)
+            novo_campo = QgsField(field)
+            if novo_campo.name().lower() == 'fid':
+                novo_campo.setName('fid_orig')
+            out_fields.append(novo_campo)
             
         new_fields = [
             QgsField('alt_terreno', QVariant.Double),
@@ -141,17 +158,27 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
         feedback.pushInfo("Iniciando extração do MDT e cálculos de GSD...")
 
         for i, feat in enumerate(features):
-            if feedback.isCanceled(): break
+            if feedback.isCanceled():
+                break
 
+            nome_foto = f"Feicao_{feat.id()}"
             try:
                 geom = feat.geometry()
-                ponto_xy = geom.asPoint()
+                if geom.isEmpty():
+                    raise Exception("Geometria vazia.")
+
+                # Garante obtenção correta do ponto mesmo se a camada for MultiPoint
+                ponto_amostra = geom.centroid().asPoint() if geom.isMultipart() else geom.asPoint()
+
+                # Reprojeta o ponto para o SRC do MDT se necessário
+                if transformador_src is not None:
+                    ponto_amostra = transformador_src.transform(ponto_amostra)
                 
                 nome_foto = str(feat[campo_nome]) if feat[campo_nome] else f"Feicao_{feat.id()}"
                 altura_voo_absoluta = float(feat[campo_altura_voo])
                 
                 # Extrai a altitude do terreno (MDT)
-                alt_terreno = self._extrair_altitude_terreno(raster_provider, ponto_xy)
+                alt_terreno = self._extrair_altitude_terreno(raster_provider, ponto_amostra)
                 
                 if alt_terreno is None:
                     raise Exception("Ponto fora da área de cobertura do MDT ou valor 'NoData'.")
@@ -166,7 +193,7 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
                 if status_qc:
                     reprovacoes[nome_foto] = f"GSD calculado: {gsd:.2f} cm (Limite: {gsd_limit} cm)"
 
-                # Gravação na nova camada
+                # Gravação na nova camada (mantendo a geometria original no SRC do vetor)
                 out_feat = QgsFeature(out_fields)
                 out_feat.setGeometry(geom)
                 
@@ -183,7 +210,8 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
                 feedback.reportError(f"Falha ao processar feição '{nome_foto}' (ID: {feat.id()}): {str(e)}")
                 reprovacoes[nome_foto] = f"ERRO DE PROCESSAMENTO: {str(e)}"
 
-            feedback.setProgress(int((i / total) * 100))
+            if total > 0:
+                feedback.setProgress(int((i / total) * 100))
 
         # Geração do relatório
         self._gerar_relatorio_txt(caminho_relatorio, reprovacoes, gsd_limit)
