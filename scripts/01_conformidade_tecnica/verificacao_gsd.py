@@ -21,15 +21,16 @@ from qgis.core import (
     QgsProcessingParameterVectorLayer,
     QgsProcessingParameterRasterLayer,
     QgsProcessingParameterField,
+    QgsProcessingParameterEnum,
     QgsProcessingParameterNumber,
     QgsProcessingParameterFeatureSink,
     QgsProcessingParameterFileDestination,
+    QgsProcessingParameterDefinition,
     QgsProcessingException,
     QgsField,
     QgsFields,
     QgsFeatureSink,
     QgsFeature,
-    QgsPointXY,
     QgsCoordinateTransform
 )
 from qgis.PyQt.QtCore import QCoreApplication, QVariant
@@ -39,13 +40,14 @@ from datetime import datetime
 class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
 
     # =========================================================================
-    # DEFINIÇÃO DE CONSTANTES DE PARÂMETROS
+    # DEFINIÇÃO DE CONSTANTES DE PARÂMETROS E PRESETS DE CÂMERAS
     # =========================================================================
     INPUT_VECTOR = 'INPUT_VECTOR'
     INPUT_RASTER = 'INPUT_RASTER'
     FIELD_NAME = 'FIELD_NAME'
     FIELD_FLIGHT_HEIGHT = 'FIELD_FLIGHT_HEIGHT'
     
+    CAMERA_PRESET = 'CAMERA_PRESET'
     SENSOR_WIDTH = 'SENSOR_WIDTH'
     FOCAL_LENGTH = 'FOCAL_LENGTH'
     IMAGE_WIDTH = 'IMAGE_WIDTH'
@@ -54,8 +56,33 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
     OUTPUT_LAYER = 'OUTPUT_LAYER'
     OUTPUT_REPORT = 'OUTPUT_REPORT'
 
+    # Catálogo de câmeras pré-definidas
+    CAMERAS = [
+        {
+            'label': 'UltraCam Eagle Prime AV510 (Focal: 100.5 mm | Sensor: 105.85 mm | Largura: 23010 px)',
+            'nome': 'UltraCam Eagle Prime AV510',
+            'focal_length': 100.5,
+            'sensor_width': 105.85,
+            'image_width': 23010
+        },
+        {
+            'label': 'Phase One iXM-100 100MP (Focal: 35.0 mm | Sensor: 43.9 mm | Largura: 11664 px)',
+            'nome': 'Phase One iXM-100 100MP',
+            'focal_length': 35.0,
+            'sensor_width': 43.9,
+            'image_width': 11664
+        },
+        {
+            'label': 'Personalizada / Outra câmera (preencher parâmetros manuais abaixo)',
+            'nome': 'Personalizada',
+            'focal_length': None,
+            'sensor_width': None,
+            'image_width': None
+        }
+    ]
+
     # =========================================================================
-    # MÉTODOS OBRIGATÓRIOS DA API QGIS
+    # MÉTODOS OBRIGATÓRIOS DA API QGIS E DESCRIÇÃO DA FERRAMENTA
     # =========================================================================
     def tr(self, string):
         return QCoreApplication.translate('Processing', string)
@@ -75,45 +102,145 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
     def groupId(self):
         return 'fiscalizacao_sei'
 
+    def shortDescription(self):
+        return self.tr("Calcula e audita o GSD das fotos aéreas a partir dos centros perspectivos (com altitude) e de um MDT raster.")
+
+    def shortHelpString(self):
+        return self.tr(
+            "<p>Calcula a Resolução Espacial (<b>GSD</b>) estimada de fotografias aéreas brutas e verifica se os valores atendem ao limite máximo de tolerância estabelecido.</p>"
+            "<p><b>Pré-requisitos obrigatórios:</b></p>"
+            "<ul>"
+            "<li><b>Camada de Pontos (Centros Perspectivos):</b> vetor pontual contendo, na tabela de atributos, o identificador da foto e a <b>altitude de voo (Z)</b> em metros.</li>"
+            "<li><b>Camada Raster (MDT):</b> Modelo Digital de Terreno em formato raster cobrindo a área do voo para extração da altitude do solo sob cada ponto (reprojetado automaticamente caso esteja em outro SRC).</li>"
+            "</ul>"
+            "<p><b>Saídas geradas:</b> camada vetorial com a altitude extraída do terreno, o GSD calculado (cm) e o status de controle de qualidade, além de relatório <code>.txt</code> listando apenas as imagens reprovadas.</p>"
+        )
+
     # =========================================================================
     # INICIALIZAÇÃO DE PARÂMETROS
     # =========================================================================
     def initAlgorithm(self, config=None):
         
         # 1. ENTRADA DE DADOS ESPACIAIS
-        self.addParameter(QgsProcessingParameterVectorLayer(self.INPUT_VECTOR, self.tr("Camada de Pontos (Centros Perspectivos)"), types=[QgsProcessing.TypeVectorPoint]))
-        self.addParameter(QgsProcessingParameterRasterLayer(self.INPUT_RASTER, self.tr("Camada Raster (MDT)")))
+        self.addParameter(QgsProcessingParameterVectorLayer(
+            self.INPUT_VECTOR,
+            self.tr("Camada de Pontos (Centros Perspectivos)"),
+            types=[QgsProcessing.TypeVectorPoint]
+        ))
+        self.addParameter(QgsProcessingParameterRasterLayer(
+            self.INPUT_RASTER,
+            self.tr("Camada Raster (MDT)")
+        ))
         
         # 2. MAPEAMENTO DE COLUNAS
-        self.addParameter(QgsProcessingParameterField(self.FIELD_NAME, self.tr("Campo com o nome da foto"), parentLayerParameterName=self.INPUT_VECTOR))
-        self.addParameter(QgsProcessingParameterField(self.FIELD_FLIGHT_HEIGHT, self.tr("Campo com a Altura do Voo (Z)"), parentLayerParameterName=self.INPUT_VECTOR, type=QgsProcessingParameterField.Numeric))
+        self.addParameter(QgsProcessingParameterField(
+            self.FIELD_NAME,
+            self.tr("Campo com o nome da foto"),
+            parentLayerParameterName=self.INPUT_VECTOR
+        ))
+        self.addParameter(QgsProcessingParameterField(
+            self.FIELD_FLIGHT_HEIGHT,
+            self.tr("Campo com a Altura do Voo (Z)"),
+            parentLayerParameterName=self.INPUT_VECTOR,
+            type=QgsProcessingParameterField.Numeric
+        ))
         
-        # 3. PARÂMETROS DA CÂMERA E LIMITES
-        self.addParameter(QgsProcessingParameterNumber(self.SENSOR_WIDTH, self.tr("Largura do Sensor (mm)"), type=QgsProcessingParameterNumber.Double, defaultValue=100.5))
-        self.addParameter(QgsProcessingParameterNumber(self.FOCAL_LENGTH, self.tr("Distância Focal (mm)"), type=QgsProcessingParameterNumber.Double, defaultValue=70.0))
-        self.addParameter(QgsProcessingParameterNumber(self.IMAGE_WIDTH, self.tr("Largura da Imagem (pixels)"), type=QgsProcessingParameterNumber.Integer, defaultValue=23000))
-        self.addParameter(QgsProcessingParameterNumber(self.GSD_LIMIT, self.tr("Limite de Tolerância do GSD (cm)"), type=QgsProcessingParameterNumber.Double, defaultValue=27.5))
+        # 3. SELEÇÃO DA CÂMERA E LIMITE DE TOLERÂNCIA
+        opcoes_cameras = [cam['label'] for cam in self.CAMERAS]
+        self.addParameter(QgsProcessingParameterEnum(
+            self.CAMERA_PRESET,
+            self.tr("Modelo de Câmera (Configuração Óptica)"),
+            options=opcoes_cameras,
+            defaultValue=0
+        ))
+
+        self.addParameter(QgsProcessingParameterNumber(
+            self.GSD_LIMIT,
+            self.tr("Limite de Tolerância do GSD (cm)"),
+            type=QgsProcessingParameterNumber.Double,
+            defaultValue=27.5
+        ))
+
+        # 4. PARÂMETROS MANUAIS (OPCIONAIS / AVANÇADOS PARA CÂMERA PERSONALIZADA)
+        param_sensor = QgsProcessingParameterNumber(
+            self.SENSOR_WIDTH,
+            self.tr("[Apenas se 'Personalizada'] Largura do Sensor (mm)"),
+            type=QgsProcessingParameterNumber.Double,
+            optional=True
+        )
+        param_sensor.setFlags(param_sensor.flags() | QgsProcessingParameterDefinition.FlagAdvanced)
+        self.addParameter(param_sensor)
+
+        param_focal = QgsProcessingParameterNumber(
+            self.FOCAL_LENGTH,
+            self.tr("[Apenas se 'Personalizada'] Distância Focal (mm)"),
+            type=QgsProcessingParameterNumber.Double,
+            optional=True
+        )
+        param_focal.setFlags(param_focal.flags() | QgsProcessingParameterDefinition.FlagAdvanced)
+        self.addParameter(param_focal)
+
+        param_img_width = QgsProcessingParameterNumber(
+            self.IMAGE_WIDTH,
+            self.tr("[Apenas se 'Personalizada'] Largura da Imagem (pixels)"),
+            type=QgsProcessingParameterNumber.Integer,
+            optional=True
+        )
+        param_img_width.setFlags(param_img_width.flags() | QgsProcessingParameterDefinition.FlagAdvanced)
+        self.addParameter(param_img_width)
         
-        # 4. ARQUIVOS DE SAÍDA
-        self.addParameter(QgsProcessingParameterFeatureSink(self.OUTPUT_LAYER, self.tr("Camada de Auditoria de GSD")))
-        self.addParameter(QgsProcessingParameterFileDestination(self.OUTPUT_REPORT, self.tr("Relatório de Reprovações (.txt)"), fileFilter='Text files (*.txt)'))
+        # 5. ARQUIVOS DE SAÍDA
+        self.addParameter(QgsProcessingParameterFeatureSink(
+            self.OUTPUT_LAYER,
+            self.tr("Camada de Auditoria de GSD")
+        ))
+        self.addParameter(QgsProcessingParameterFileDestination(
+            self.OUTPUT_REPORT,
+            self.tr("Relatório de Reprovações (.txt)"),
+            fileFilter='Text files (*.txt)'
+        ))
 
     # =========================================================================
     # MÉTODO PRINCIPAL DE PROCESSAMENTO
     # =========================================================================
     def processAlgorithm(self, parameters, context, feedback):
         
-        # Recuperação de parâmetros
+        # Recuperação de parâmetros de entrada
         vector_layer = self.parameterAsVectorLayer(parameters, self.INPUT_VECTOR, context)
         raster_layer = self.parameterAsRasterLayer(parameters, self.INPUT_RASTER, context)
         campo_nome = self.parameterAsString(parameters, self.FIELD_NAME, context)
         campo_altura_voo = self.parameterAsString(parameters, self.FIELD_FLIGHT_HEIGHT, context)
-        
-        sensor_width = self.parameterAsDouble(parameters, self.SENSOR_WIDTH, context)
-        focal_length = self.parameterAsDouble(parameters, self.FOCAL_LENGTH, context)
-        image_width = self.parameterAsDouble(parameters, self.IMAGE_WIDTH, context)
         gsd_limit = self.parameterAsDouble(parameters, self.GSD_LIMIT, context)
         caminho_relatorio = self.parameterAsFileOutput(parameters, self.OUTPUT_REPORT, context)
+
+        # Resolução dos parâmetros da câmera selecionada
+        camera_idx = self.parameterAsEnum(parameters, self.CAMERA_PRESET, context)
+        camera_selecionada = self.CAMERAS[camera_idx]
+        camera_nome = camera_selecionada['nome']
+
+        if camera_selecionada['focal_length'] is not None:
+            sensor_width = camera_selecionada['sensor_width']
+            focal_length = camera_selecionada['focal_length']
+            image_width = camera_selecionada['image_width']
+        else:
+            # Modo Personalizado: valida se os três campos avançados foram preenchidos
+            if (
+                parameters.get(self.SENSOR_WIDTH) is None or
+                parameters.get(self.FOCAL_LENGTH) is None or
+                parameters.get(self.IMAGE_WIDTH) is None
+            ):
+                raise QgsProcessingException(
+                    "Ao selecionar 'Personalizada', é obrigatório preencher Largura do Sensor, "
+                    "Distância Focal e Largura da Imagem em Parâmetros Avançados."
+                )
+            sensor_width = self.parameterAsDouble(parameters, self.SENSOR_WIDTH, context)
+            focal_length = self.parameterAsDouble(parameters, self.FOCAL_LENGTH, context)
+            image_width = self.parameterAsInt(parameters, self.IMAGE_WIDTH, context)
+
+        feedback.pushInfo(
+            f"Câmera selecionada: {camera_nome} | Focal: {focal_length} mm | "
+            f"Sensor: {sensor_width} mm | Largura: {image_width} px"
+        )
 
         # Configuração do provedor do raster para extração de valores
         raster_provider = raster_layer.dataProvider()
@@ -148,7 +275,14 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
         for field in new_fields: 
             out_fields.append(field)
 
-        (sink, dest_id) = self.parameterAsSink(parameters, self.OUTPUT_LAYER, context, out_fields, vector_layer.wkbType(), vector_layer.crs())
+        (sink, dest_id) = self.parameterAsSink(
+            parameters,
+            self.OUTPUT_LAYER,
+            context,
+            out_fields,
+            vector_layer.wkbType(),
+            vector_layer.crs()
+        )
 
         # Inicialização do processamento
         features = vector_layer.getFeatures()
@@ -214,7 +348,13 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
                 feedback.setProgress(int((i / total) * 100))
 
         # Geração do relatório
-        self._gerar_relatorio_txt(caminho_relatorio, reprovacoes, gsd_limit)
+        info_camera = {
+            'nome': camera_nome,
+            'focal_length': focal_length,
+            'sensor_width': sensor_width,
+            'image_width': image_width
+        }
+        self._gerar_relatorio_txt(caminho_relatorio, reprovacoes, gsd_limit, info_camera)
 
         return {self.OUTPUT_LAYER: dest_id, self.OUTPUT_REPORT: caminho_relatorio}
 
@@ -250,7 +390,7 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
             return "Reprovado"
         return None
 
-    def _gerar_relatorio_txt(self, path, reprovacoes, limite):
+    def _gerar_relatorio_txt(self, path, reprovacoes, limite, info_camera):
         """Gera o relatório em .txt, listando apenas os centros perspectivos reprovados."""
         agora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         try:
@@ -259,6 +399,12 @@ class AnaliseResolucaoEspacialGSD(QgsProcessingAlgorithm):
                 f.write("       RELATÓRIO DE AUDITORIA DE RESOLUÇÃO ESPACIAL (GSD)\n")
                 f.write("===============================================================\n")
                 f.write(f"Data: {agora}\n")
+                f.write(f"Câmera: {info_camera['nome']}\n")
+                f.write(
+                    f"Configuração Óptica: Focal = {info_camera['focal_length']} mm | "
+                    f"Sensor = {info_camera['sensor_width']} mm | "
+                    f"Largura = {info_camera['image_width']} px\n"
+                )
                 f.write(f"Limite Máximo de GSD Tolerável: {limite} cm\n")
                 f.write("---------------------------------------------------------------\n\n")
 
