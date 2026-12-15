@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Plugin QGIS para Análise de Qualidade de Voo Aerofotogramétrico (Entrada Vetorial - Relatório HTML)
+Algoritmo QGIS para Análise de Qualidade de Voo Aerofotogramétrico (Entrada Vetorial - Saída HTML)
 
 Este algoritmo processa uma camada vetorial de pontos contendo os ângulos de 
-atitude (omega/phi/kappa) e gera um relatório de controle de qualidade formatado em HTML 
-baseado em limites de inclinação (tilt) e deriva (yaw drift).
+atitude (omega/phi/kappa) e gera um relatório de controle de qualidade formatado em HTML:
+    - Padrão Edital: Inclinação longitudinal e transversal (|ω| e |φ|) avaliadas individualmente
+      por foto e média absoluta por faixa.
+    - Opcional (Normas Internacionais / FAA): Tilt resultante t = √(ω² + φ²) por foto e média por faixa.
+    - Deriva (yaw drift): Cálculo vetorial (Ângulo Duplo) para normalizar inversões de sentido de voo.
 
-Cálculos:
-    - Tilt: √(ω² + φ²) - magnitude do vetor de inclinação
-    - Deriva: Cálculo vetorial (Ângulo Duplo) para normalizar inversões de sentido de voo.
-
-Autor: Fiscalização Mapeamento SEI
+Autor: Eliza Silva Maia • Fiscalização Fotos SEI Teste Plugin
 Data: 2026
 """
 
@@ -21,6 +20,7 @@ from qgis.core import (
     QgsProcessingParameterField,
     QgsProcessingParameterFileDestination,
     QgsProcessingParameterNumber,
+    QgsProcessingParameterBoolean,
     QgsProcessingException
 )
 from qgis.PyQt.QtCore import QCoreApplication
@@ -30,9 +30,9 @@ import html
 from datetime import datetime
 
 
-class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
+class AnaliseQualidadeVooVetor2(QgsProcessingAlgorithm):
     """
-    Algoritmo de análise de qualidade de voo para fotogrametria com saída em HTML.
+    Algoritmo de análise de qualidade de voo para fotogrametria com saída em HTML (Modo Dual).
     """
 
     # =========================================================================
@@ -48,10 +48,12 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
     COL_PHI = 'COL_PHI'
     COL_KAPPA = 'COL_KAPPA'
 
-    LIMIT_TILT_PHOTO = 'LIMIT_TILT_PHOTO'
-    LIMIT_TILT_STRIP = 'LIMIT_TILT_STRIP'
+    LIMIT_INCL_PHOTO = 'LIMIT_INCL_PHOTO'
+    LIMIT_INCL_STRIP = 'LIMIT_INCL_STRIP'
     LIMIT_DERIVA_PHOTO = 'LIMIT_DERIVA_PHOTO'
     LIMIT_DERIVA_STRIP = 'LIMIT_DERIVA_STRIP'
+
+    CALC_TILT = 'CALC_TILT'
 
     # =========================================================================
     # MÉTODOS OBRIGATÓRIOS DA API QGIS
@@ -59,19 +61,19 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
 
     def tr(self, string):
         """Traduz string usando o sistema de internacionalização do QGIS."""
-        return QCoreApplication.translate('AnaliseQualidadeVooVetor', string)
+        return QCoreApplication.translate('AnaliseQualidadeVooVetor2', string)
 
     def createInstance(self):
         """Cria uma nova instância do algoritmo."""
-        return AnaliseQualidadeVooVetor()
+        return AnaliseQualidadeVooVetor2()
 
     def name(self):
         """Retorna o identificador único do algoritmo."""
-        return 'relatorio_atitude_vetor'
+        return 'relatorio_atitude_vetor_2'
 
     def displayName(self):
         """Retorna o nome exibido do algoritmo."""
-        return self.tr('Fotos Brutas - Vetor - Ângulos de Atitude (omega/phi/kappa)')
+        return self.tr('Fotos Brutas - Vetor - Ângulos de Atitude (omega/phi/kappa) HTML')
 
     def group(self):
         """Retorna o grupo do algoritmo."""
@@ -80,6 +82,14 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
     def groupId(self):
         """Retorna o ID do grupo."""
         return 'fiscalizacao_sei'
+
+    def shortHelpString(self):
+        return self.tr(
+            "Processa uma camada vetorial de pontos contendo os ângulos de atitude "
+            "(omega, phi, kappa) e gera um relatório técnico em HTML validando "
+            "inclinação (|ω| e |φ| individuais conforme edital) e deriva (yaw drift) "
+            "por foto e por faixa. Opcionalmente, permite avaliar também o Tilt resultante √(ω² + φ²)."
+        )
 
     # =========================================================================
     # INICIALIZAÇÃO DE PARÂMETROS
@@ -144,8 +154,8 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
 
         self.addParameter(
             QgsProcessingParameterNumber(
-                self.LIMIT_TILT_PHOTO,
-                self.tr('Limite Tilt (Foto)'),
+                self.LIMIT_INCL_PHOTO,
+                self.tr('Limite Inclinação ω e φ (Foto)'),
                 type=QgsProcessingParameterNumber.Double,
                 defaultValue=3.0,
                 minValue=0.1
@@ -154,8 +164,8 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
 
         self.addParameter(
             QgsProcessingParameterNumber(
-                self.LIMIT_TILT_STRIP,
-                self.tr('Limite Tilt (Média Faixa)'),
+                self.LIMIT_INCL_STRIP,
+                self.tr('Limite Inclinação ω e φ (Média Faixa)'),
                 type=QgsProcessingParameterNumber.Double,
                 defaultValue=2.0,
                 minValue=0.1
@@ -179,6 +189,15 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
                 type=QgsProcessingParameterNumber.Double,
                 defaultValue=1.0,
                 minValue=0.1
+            )
+        )
+
+        # Opção complementar para calcular também o Tilt resultante
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.CALC_TILT,
+                self.tr('Calcular e avaliar também o Tilt resultante √(ω² + φ²) (critério geométrico complementar)'),
+                defaultValue=False
             )
         )
 
@@ -217,7 +236,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
             df = self._extrair_feicoes_para_dataframe(source, params['colunas'], total_feicoes, feedback)
 
             # 2. Cálculo de métricas
-            df = self._calcular_metricas(df, feedback)
+            df = self._calcular_metricas(df, params['calcular_tilt'], feedback)
 
             faixas_vazias = df[df['Faixa'].isna() | (df['Faixa'] == '')]
             if len(faixas_vazias) > 0:
@@ -226,16 +245,22 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
                 )
 
             # 3. Análise por Faixa
-            resumo_faixas = df.groupby('Faixa').agg({
-                'tilt_calc': 'mean',
+            agg_dict = {
+                'omega_abs': 'mean',
+                'phi_abs': 'mean',
                 'deriva_calc': 'mean'
-            }).reset_index()
+            }
+            if params['calcular_tilt']:
+                agg_dict['tilt_calc'] = 'mean'
+
+            resumo_faixas = df.groupby('Faixa').agg(agg_dict).reset_index()
 
             # 4. Validação de Qualidade
             validacao = self._validar_qualidade(
                 df,
                 resumo_faixas,
-                params['limites']
+                params['limites'],
+                params['calcular_tilt']
             )
 
             # 5. Geração do Relatório HTML
@@ -262,6 +287,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
         """Organiza os parâmetros do algoritmo em um dicionário."""
         return {
             'arquivo_saida': self.parameterAsString(parameters, self.OUTPUT_REPORT, context),
+            'calcular_tilt': self.parameterAsBoolean(parameters, self.CALC_TILT, context),
             'colunas': {
                 'id': self.parameterAsString(parameters, self.COL_ID, context),
                 'faixa': self.parameterAsString(parameters, self.COL_FAIXA, context),
@@ -270,8 +296,8 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
                 'kappa': self.parameterAsString(parameters, self.COL_KAPPA, context)
             },
             'limites': {
-                'tilt_foto': self.parameterAsDouble(parameters, self.LIMIT_TILT_PHOTO, context),
-                'tilt_faixa': self.parameterAsDouble(parameters, self.LIMIT_TILT_STRIP, context),
+                'incl_foto': self.parameterAsDouble(parameters, self.LIMIT_INCL_PHOTO, context),
+                'incl_faixa': self.parameterAsDouble(parameters, self.LIMIT_INCL_STRIP, context),
                 'deriva_foto': self.parameterAsDouble(parameters, self.LIMIT_DERIVA_PHOTO, context),
                 'deriva_faixa': self.parameterAsDouble(parameters, self.LIMIT_DERIVA_STRIP, context)
             }
@@ -311,8 +337,8 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
             
         return df
 
-    def _calcular_metricas(self, df, feedback):
-        """Calcula tilt e deriva baseando-se nos atributos extraídos utilizando estatística direcional."""
+    def _calcular_metricas(self, df, calcular_tilt, feedback):
+        """Calcula magnitudes individuais de omega e phi, deriva direcional e, opcionalmente, o tilt resultante."""
         linhas_antes = len(df)
         df = df.dropna(subset=['W', 'P', 'K'])
         linhas_depois = len(df)
@@ -322,8 +348,21 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
                 self.tr(f"{linhas_antes - linhas_depois} feições com valores de ângulo nulos foram ignoradas.")
             )
 
-        df['tilt_calc'] = np.sqrt(df['W']**2 + df['P']**2)
+        # Verificação de sanidade no agrupamento de faixas
+        if len(df) > 1 and df['Faixa'].nunique() == len(df):
+            feedback.pushWarning(
+                self.tr("Atenção: O número de faixas distintas é igual ao total de fotos (1 foto por faixa). Verifique se o campo de Faixa está correto.")
+            )
+
+        # Magnitudes individuais conforme edital (|ω| e |φ|)
+        df['omega_abs'] = df['W'].abs()
+        df['phi_abs'] = df['P'].abs()
+
+        # Cálculo opcional do Tilt resultante
+        if calcular_tilt:
+            df['tilt_calc'] = np.sqrt(df['W']**2 + df['P']**2)
         
+        # Cálculo vetorial de deriva (ângulo duplo)
         k_rad_duplo = np.radians(df['K'] * 2)
         df['k_x'] = np.cos(k_rad_duplo)
         df['k_y'] = np.sin(k_rad_duplo)
@@ -340,63 +379,82 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
         df = df.drop(columns=['k_x', 'k_y'])
         return df
 
-    def _validar_qualidade(self, df, resumo_faixas, limites):
-        """Valida as métricas processadas contra os limites fornecidos."""
-        return {
-            'tilt_foto': df[df['tilt_calc'] > limites['tilt_foto']],
-            'deriva_foto': df[df['deriva_calc'] > limites['deriva_foto']],  # Corrigido de 'deriva_calc' para 'deriva_foto'
-            'tilt_faixa': resumo_faixas[resumo_faixas['tilt_calc'] > limites['tilt_faixa']],
+    def _validar_qualidade(self, df, resumo_faixas, limites, calcular_tilt):
+        """Valida ω, φ, deriva e (opcionalmente) tilt contra os limites fornecidos."""
+        res = {
+            'incl_foto': df[(df['omega_abs'] > limites['incl_foto']) | (df['phi_abs'] > limites['incl_foto'])],
+            'incl_faixa': resumo_faixas[(resumo_faixas['omega_abs'] > limites['incl_faixa']) | (resumo_faixas['phi_abs'] > limites['incl_faixa'])],
+            'deriva_foto': df[df['deriva_calc'] > limites['deriva_foto']],
             'deriva_faixa': resumo_faixas[resumo_faixas['deriva_calc'] > limites['deriva_faixa']]
         }
+        if calcular_tilt:
+            res['tilt_foto'] = df[df['tilt_calc'] > limites['incl_foto']]
+            res['tilt_faixa'] = resumo_faixas[resumo_faixas['tilt_calc'] > limites['incl_faixa']]
+        return res
 
     def _gerar_conteudo_html(self, nome_camada, total_feicoes, params, df, resumo, validacao):
         """Formata o relatório final em HTML com estilização moderna."""
         agora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         limites = params['limites']
+        calcular_tilt = params['calcular_tilt']
         
-        qtd_tilt_foto_reprov = len(validacao['tilt_foto'])
-        qtd_tilt_faixa_reprov = len(validacao['tilt_faixa'])
+        qtd_incl_foto_reprov = len(validacao['incl_foto'])
+        qtd_incl_faixa_reprov = len(validacao['incl_faixa'])
         qtd_deriva_foto_reprov = len(validacao['deriva_foto'])
         qtd_deriva_faixa_reprov = len(validacao['deriva_faixa'])
+
+        qtd_tilt_foto_reprov = len(validacao['tilt_foto']) if calcular_tilt else 0
+        qtd_tilt_faixa_reprov = len(validacao['tilt_faixa']) if calcular_tilt else 0
         
-        total_reprovacoes = qtd_tilt_foto_reprov + qtd_tilt_faixa_reprov + qtd_deriva_foto_reprov + qtd_deriva_faixa_reprov
-        aprovado = (total_reprovacoes == 0)
+        total_reprovacoes_edital = qtd_incl_foto_reprov + qtd_incl_faixa_reprov + qtd_deriva_foto_reprov + qtd_deriva_faixa_reprov
+        aprovado_edital = (total_reprovacoes_edital == 0)
 
         secoes_detalhes = []
 
-        if qtd_tilt_foto_reprov > 0:
-            linhas_tf = "".join([
-                f"<tr><td><code>{html.escape(str(row['ID']))}</code></td>"
-                f"<td>{html.escape(str(row['Faixa']))}</td>"
-                f"<td><span class='badge badge-warning'>{row['tilt_calc']:.2f}°</span></td></tr>"
-                for _, row in validacao['tilt_foto'].iterrows()
-            ])
+        # 1. Inclinação individual por foto (ω e φ)
+        if qtd_incl_foto_reprov > 0:
+            linhas_if = []
+            for _, row in validacao['incl_foto'].iterrows():
+                badge_w = f"<span class='badge badge-warning'>{row['W']:.2f}°</span>" if row['omega_abs'] > limites['incl_foto'] else f"{row['W']:.2f}°"
+                badge_p = f"<span class='badge badge-warning'>{row['P']:.2f}°</span>" if row['phi_abs'] > limites['incl_foto'] else f"{row['P']:.2f}°"
+                linhas_if.append(
+                    f"<tr><td><code>{html.escape(str(row['ID']))}</code></td>"
+                    f"<td>{html.escape(str(row['Faixa']))}</td>"
+                    f"<td>{badge_w}</td>"
+                    f"<td>{badge_p}</td></tr>"
+                )
             secoes_detalhes.append(f"""
             <div class="section-card border-warning">
-                <h3>⚠️ Fotos com Ângulo de Tilt Acima do Limite ({qtd_tilt_foto_reprov} fotos > {limites['tilt_foto']}°)</h3>
+                <h3>⚠️ [Edital] Fotos com Inclinação (ω ou φ) Acima do Limite ({qtd_incl_foto_reprov} fotos &gt; {limites['incl_foto']}°)</h3>
                 <table>
-                    <thead><tr><th>ID da Foto</th><th>Faixa</th><th style="width: 140px;">Tilt Calculado</th></tr></thead>
-                    <tbody>{linhas_tf}</tbody>
+                    <thead><tr><th>ID da Foto</th><th>Faixa</th><th style="width: 140px;">Omega (ω)</th><th style="width: 140px;">Phi (φ)</th></tr></thead>
+                    <tbody>{"".join(linhas_if)}</tbody>
                 </table>
             </div>
             """)
 
-        if qtd_tilt_faixa_reprov > 0:
-            linhas_tfx = "".join([
-                f"<tr><td>{html.escape(str(row['Faixa']))}</td>"
-                f"<td><span class='badge badge-warning'>{row['tilt_calc']:.2f}°</span></td></tr>"
-                for _, row in validacao['tilt_faixa'].iterrows()
-            ])
+        # 2. Inclinação média individual por faixa (|ω| e |φ|)
+        if qtd_incl_faixa_reprov > 0:
+            linhas_ifx = []
+            for _, row in validacao['incl_faixa'].iterrows():
+                badge_w = f"<span class='badge badge-warning'>{row['omega_abs']:.2f}°</span>" if row['omega_abs'] > limites['incl_faixa'] else f"{row['omega_abs']:.2f}°"
+                badge_p = f"<span class='badge badge-warning'>{row['phi_abs']:.2f}°</span>" if row['phi_abs'] > limites['incl_faixa'] else f"{row['phi_abs']:.2f}°"
+                linhas_ifx.append(
+                    f"<tr><td>{html.escape(str(row['Faixa']))}</td>"
+                    f"<td>{badge_w}</td>"
+                    f"<td>{badge_p}</td></tr>"
+                )
             secoes_detalhes.append(f"""
             <div class="section-card border-warning">
-                <h3>⚠️ Faixas com Tilt Médio Acima do Limite ({qtd_tilt_faixa_reprov} faixas > {limites['tilt_faixa']}°)</h3>
+                <h3>⚠️ [Edital] Faixas com Inclinação Média (|ω| ou |φ|) Acima do Limite ({qtd_incl_faixa_reprov} faixas &gt; {limites['incl_faixa']}°)</h3>
                 <table>
-                    <thead><tr><th>Faixa de Voo</th><th style="width: 160px;">Tilt Médio Calculado</th></tr></thead>
-                    <tbody>{linhas_tfx}</tbody>
+                    <thead><tr><th>Faixa de Voo</th><th style="width: 160px;">Média |ω|</th><th style="width: 160px;">Média |φ|</th></tr></thead>
+                    <tbody>{"".join(linhas_ifx)}</tbody>
                 </table>
             </div>
             """)
 
+        # 3. Deriva por foto
         if qtd_deriva_foto_reprov > 0:
             linhas_df = "".join([
                 f"<tr><td><code>{html.escape(str(row['ID']))}</code></td>"
@@ -406,7 +464,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
             ])
             secoes_detalhes.append(f"""
             <div class="section-card border-danger">
-                <h3>🚫 Fotos com Deriva (Yaw Drift) Acima do Limite ({qtd_deriva_foto_reprov} fotos > {limites['deriva_foto']}°)</h3>
+                <h3>🚫 [Edital] Fotos com Deriva (Yaw Drift) Acima do Limite ({qtd_deriva_foto_reprov} fotos &gt; {limites['deriva_foto']}°)</h3>
                 <table>
                     <thead><tr><th>ID da Foto</th><th>Faixa</th><th style="width: 140px;">Deriva Calculada</th></tr></thead>
                     <tbody>{linhas_df}</tbody>
@@ -414,6 +472,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
             </div>
             """)
 
+        # 4. Deriva média por faixa
         if qtd_deriva_faixa_reprov > 0:
             linhas_dfx = "".join([
                 f"<tr><td>{html.escape(str(row['Faixa']))}</td>"
@@ -422,7 +481,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
             ])
             secoes_detalhes.append(f"""
             <div class="section-card border-danger">
-                <h3>🚫 Faixas com Deriva Média Acima do Limite ({qtd_deriva_faixa_reprov} faixas > {limites['deriva_faixa']}°)</h3>
+                <h3>🚫 [Edital] Faixas com Deriva Média Acima do Limite ({qtd_deriva_faixa_reprov} faixas &gt; {limites['deriva_faixa']}°)</h3>
                 <table>
                     <thead><tr><th>Faixa de Voo</th><th style="width: 160px;">Deriva Média Calculada</th></tr></thead>
                     <tbody>{linhas_dfx}</tbody>
@@ -430,14 +489,67 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
             </div>
             """)
 
-        if aprovado:
+        if aprovado_edital:
             secoes_detalhes.append("""
             <div class="alert-success">
-                <strong>✓ CONFORMIDADE TOTAL:</strong> Todas as fotos e faixas avaliadas atenderam rigorosamente aos limites de inclinação (tilt) e deriva estabelecidos.
+                <strong>✓ CONFORMIDADE TOTAL (CRITÉRIO EDITAL):</strong> Todas as fotos e faixas avaliadas atenderam rigorosamente aos limites individuais de inclinação (ω e φ) e deriva estabelecidos.
             </div>
             """)
 
+        # 5. Bloco Complementar Opcional: Tilt Resultante
+        if calcular_tilt:
+            if qtd_tilt_foto_reprov > 0:
+                linhas_tf = "".join([
+                    f"<tr><td><code>{html.escape(str(row['ID']))}</code></td>"
+                    f"<td>{html.escape(str(row['Faixa']))}</td>"
+                    f"<td>{row['W']:.2f}°</td>"
+                    f"<td>{row['P']:.2f}°</td>"
+                    f"<td><span class='badge badge-info'>{row['tilt_calc']:.2f}°</span></td></tr>"
+                    for _, row in validacao['tilt_foto'].iterrows()
+                ])
+                secoes_detalhes.append(f"""
+                <div class="section-card border-info">
+                    <h3>📐 [Complementar] Fotos com Tilt Resultante √(ω² + φ²) &gt; {limites['incl_foto']}° ({qtd_tilt_foto_reprov} fotos)</h3>
+                    <table>
+                        <thead><tr><th>ID da Foto</th><th>Faixa</th><th>Omega (ω)</th><th>Phi (φ)</th><th style="width: 150px;">Tilt Resultante</th></tr></thead>
+                        <tbody>{linhas_tf}</tbody>
+                    </table>
+                </div>
+                """)
+
+            if qtd_tilt_faixa_reprov > 0:
+                linhas_tfx = "".join([
+                    f"<tr><td>{html.escape(str(row['Faixa']))}</td>"
+                    f"<td><span class='badge badge-info'>{row['tilt_calc']:.2f}°</span></td></tr>"
+                    for _, row in validacao['tilt_faixa'].iterrows()
+                ])
+                secoes_detalhes.append(f"""
+                <div class="section-card border-info">
+                    <h3>📐 [Complementar] Faixas com Tilt Médio Resultante &gt; {limites['incl_faixa']}° ({qtd_tilt_faixa_reprov} faixas)</h3>
+                    <table>
+                        <thead><tr><th>Faixa de Voo</th><th style="width: 180px;">Tilt Médio Resultante</th></tr></thead>
+                        <tbody>{linhas_tfx}</tbody>
+                    </table>
+                </div>
+                """)
+
+            if qtd_tilt_foto_reprov == 0 and qtd_tilt_faixa_reprov == 0:
+                secoes_detalhes.append("""
+                <div class="alert-info">
+                    <strong>📐 ANÁLISE COMPLEMENTAR (TILT RESULTANTE):</strong> Nenhuma foto ou faixa excedeu os limiares mesmo sob o critério geométrico composto √(ω² + φ²).
+                </div>
+                """)
+
         bloco_detalhes = "\n".join(secoes_detalhes)
+
+        kpi_tilt_html = ""
+        if calcular_tilt:
+            kpi_tilt_html = f"""
+            <div class="kpi-card { 'kpi-info' if (qtd_tilt_foto_reprov + qtd_tilt_faixa_reprov) > 0 else 'kpi-success' }">
+                <div class="value">{qtd_tilt_foto_reprov} / {qtd_tilt_faixa_reprov}</div>
+                <div class="label">Alertas Tilt (Foto / Faixa)</div>
+            </div>
+            """
 
         return f"""<!DOCTYPE html>
 <html lang="pt-BR">
@@ -455,6 +567,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
             --success: #198754;
             --warning: #d97706;
             --danger: #dc3545;
+            --info: #0284c7;
             --border: #e2e8f0;
         }}
         * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -510,7 +623,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
         }}
         .kpi-grid {{
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
             gap: 16px;
             margin-bottom: 28px;
         }}
@@ -535,6 +648,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
         .kpi-success .value {{ color: var(--success); }}
         .kpi-warning .value {{ color: var(--warning); }}
         .kpi-danger .value {{ color: var(--danger); }}
+        .kpi-info .value {{ color: var(--info); }}
         .kpi-primary .value {{ color: var(--primary); }}
 
         .section-card {{
@@ -548,6 +662,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
         }}
         .border-warning {{ border-left-color: var(--warning); }}
         .border-danger {{ border-left-color: var(--danger); }}
+        .border-info {{ border-left-color: var(--info); }}
 
         .section-card h3 {{
             font-size: 1.1rem;
@@ -587,6 +702,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
         }}
         .badge-warning {{ background: #fef3c7; color: #92400e; }}
         .badge-danger {{ background: #fee2e2; color: #991b1b; }}
+        .badge-info {{ background: #e0f2fe; color: #075985; }}
         .alert-success {{
             background-color: #d1e7dd;
             color: #0f5132;
@@ -594,6 +710,16 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
             padding: 18px 22px;
             border-radius: 10px;
             font-size: 1rem;
+            margin-bottom: 18px;
+        }}
+        .alert-info {{
+            background-color: #e0f2fe;
+            color: #075985;
+            border: 1px solid #bae6fd;
+            padding: 18px 22px;
+            border-radius: 10px;
+            font-size: 1rem;
+            margin-bottom: 18px;
         }}
         .footer {{
             text-align: center;
@@ -607,7 +733,7 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
     <div class="container">
         <div class="header">
             <h1>Relatório de Controle de Qualidade de Voo (Vetorial)</h1>
-            <p>Análise de Ângulos de Atitude (Omega, Phi, Kappa) • Fiscalização Mapeamento SEI</p>
+            <p>Análise de Ângulos de Atitude (Omega, Phi, Kappa) • Fiscalização Fotos SEI Teste Plugin</p>
         </div>
 
         <div class="meta-grid">
@@ -624,8 +750,8 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
                 <strong>{total_feicoes}</strong>
             </div>
             <div class="meta-item">
-                <span>Limites (Tilt / Deriva)</span>
-                <strong>Foto: {limites['tilt_foto']}° / {limites['deriva_foto']}°<br>Faixa: {limites['tilt_faixa']}° / {limites['deriva_faixa']}°</strong>
+                <span>Limites (ω e φ / Deriva)</span>
+                <strong>Foto: {limites['incl_foto']}° / {limites['deriva_foto']}°<br>Faixa: {limites['incl_faixa']}° / {limites['deriva_faixa']}°</strong>
             </div>
         </div>
 
@@ -634,24 +760,25 @@ class AnaliseQualidadeVooVetor(QgsProcessingAlgorithm):
                 <div class="value">{len(resumo)}</div>
                 <div class="label">Faixas Distintas</div>
             </div>
-            <div class="kpi-card { 'kpi-warning' if qtd_tilt_foto_reprov > 0 else 'kpi-success' }">
-                <div class="value">{qtd_tilt_foto_reprov}</div>
-                <div class="label">Fotos com Tilt Inválido</div>
+            <div class="kpi-card { 'kpi-warning' if qtd_incl_foto_reprov > 0 else 'kpi-success' }">
+                <div class="value">{qtd_incl_foto_reprov}</div>
+                <div class="label">Fotos com ω ou φ Inválido</div>
             </div>
-            <div class="kpi-card { 'kpi-warning' if qtd_tilt_faixa_reprov > 0 else 'kpi-success' }">
-                <div class="value">{qtd_tilt_faixa_reprov}</div>
-                <div class="label">Faixas com Tilt Inválido</div>
+            <div class="kpi-card { 'kpi-warning' if qtd_incl_faixa_reprov > 0 else 'kpi-success' }">
+                <div class="value">{qtd_incl_faixa_reprov}</div>
+                <div class="label">Faixas com ω ou φ Inválido</div>
             </div>
             <div class="kpi-card { 'kpi-danger' if (qtd_deriva_foto_reprov + qtd_deriva_faixa_reprov) > 0 else 'kpi-success' }">
                 <div class="value">{qtd_deriva_foto_reprov + qtd_deriva_faixa_reprov}</div>
                 <div class="label">Irregularidades de Deriva</div>
             </div>
+            {kpi_tilt_html}
         </div>
 
         {bloco_detalhes}
 
         <div class="footer">
-            Gerado automaticamente pelo QGIS Processing Toolbox • Algoritmo: relatorio_atitude_vetor
+            Gerado automaticamente pelo QGIS Processing Toolbox • Algoritmo: relatorio_atitude_vetor_2
         </div>
     </div>
 </body>
