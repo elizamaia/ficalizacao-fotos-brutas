@@ -1,0 +1,505 @@
+# -*- coding: utf-8 -*-
+
+"""
+Plugin QGIS para Verificação de Conformidade de Sistema de Referência (EPSG) - Versão 2 (Saída HTML)
+
+Este algoritmo realiza a varredura recursiva em pastas para validar se as imagens 
+fotogramétricas (TIFF/GeoTIFF) possuem o sistema de referência de coordenadas (CRS) 
+especificado pelo usuário, gerando um relatório técnico formatado em HTML.
+
+Baseado nas normativas de qualidade cartográfica (ET-EDGV) citadas no Projeto 
+de Mestrado de Eliza Silva Maia (UFBA).
+
+Cálculos:
+    - Extração de metadados via GDAL (osgeo).
+    - Comparação de Authority ID (EPSG) entre o arquivo e o parâmetro alvo.
+
+Autor: Mestrado - Scripts para QGIS
+Data: 27/11/2026
+"""
+
+from qgis.core import (
+    QgsProcessingAlgorithm,
+    QgsProcessingParameterFile,
+    QgsProcessingParameterCrs,
+    QgsProcessingParameterFileDestination,
+    QgsProcessingException
+)
+from qgis.PyQt.QtCore import QCoreApplication
+import os
+import html
+from osgeo import gdal, osr
+from datetime import datetime
+
+
+class VerificacaoEpsgImagens2(QgsProcessingAlgorithm):
+    """
+    Algoritmo de auditoria de EPSG para imagens brutas com saída em HTML.
+    """
+
+    # Constantes de Parâmetros
+    INPUT_FOLDER = 'INPUT_FOLDER'
+    TARGET_CRS = 'TARGET_CRS'
+    OUTPUT_REPORT = 'OUTPUT_REPORT'
+
+    def tr(self, string):
+        return QCoreApplication.translate('Processing', string)
+
+    def createInstance(self):
+        return VerificacaoEpsgImagens2()
+
+    def name(self):
+        return 'verificacao_epsg_fotos_2'
+
+    def displayName(self):
+        return self.tr("Fotos Brutas - Imagem - Sistema de Referência (EPSG) HTML")
+
+    def group(self):
+        return self.tr('Fiscalização Mapeamento SEI')
+
+    def groupId(self):
+        return 'fiscalizacao_sei'
+
+    def shortHelpString(self):
+        return self.tr("Varre pastas e subpastas em busca de arquivos TIFF/GeoTIFF, "
+                       "verificando se o EPSG corresponde ao sistema alvo definido e "
+                       "gerando um relatório técnico em HTML.")
+
+    def initAlgorithm(self, config=None):
+        """
+        Define a interface de entrada e saída.
+        """
+        # Pasta de Entrada
+        self.addParameter(
+            QgsProcessingParameterFile(
+                self.INPUT_FOLDER,
+                self.tr("Selecione a pasta raiz das imagens"),
+                behavior=QgsProcessingParameterFile.Folder
+            )
+        )
+
+        # EPSG Alvo (Lista do QGIS)
+        self.addParameter(
+            QgsProcessingParameterCrs(
+                self.TARGET_CRS,
+                self.tr("Sistema de Referência (CRS) esperado"),
+                defaultValue='EPSG:4674'  # SIRGAS 2000 como padrão
+            )
+        )
+
+        # Arquivo de Saída (.html)
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                self.OUTPUT_REPORT,
+                self.tr("Caminho para o Relatório de Auditoria (.html)"),
+                fileFilter='HTML files (*.html)'
+            )
+        )
+
+    def processAlgorithm(self, parameters, context, feedback):
+        """
+        Execução central do processamento.
+        """
+        pasta_raiz = self.parameterAsString(parameters, self.INPUT_FOLDER, context)
+        crs_alvo_obj = self.parameterAsCrs(parameters, self.TARGET_CRS, context)
+        caminho_relatorio = self.parameterAsFileOutput(parameters, self.OUTPUT_REPORT, context)
+
+        # Extrair apenas o código numérico (ex: 4674)
+        epsg_alvo = crs_alvo_obj.postgisSrid()
+
+        # Coleta de arquivos
+        arquivos_tiff = self._listar_arquivos_tiff(pasta_raiz)
+        total_arquivos = len(arquivos_tiff)
+
+        if total_arquivos == 0:
+            raise QgsProcessingException(self.tr("Nenhum arquivo TIFF encontrado na pasta informada."))
+
+        feedback.pushInfo(f"Iniciando verificação em {total_arquivos} arquivos...")
+
+        # Estruturas de dados para o relatório
+        resultados = {
+            'corretos': [],
+            'divergentes': [],
+            'sem_crs': [],
+            'erros': []
+        }
+
+        # Loop de processamento com tratamento de erros
+        for i, caminho in enumerate(arquivos_tiff):
+            if feedback.isCanceled():
+                break
+
+            try:
+                status, info = self._verificar_epsg_imagem(caminho, epsg_alvo)
+                
+                if status == 'CORRETO':
+                    resultados['corretos'].append(caminho)
+                elif status == 'DIVERGENTE':
+                    resultados['divergentes'].append({'path': caminho, 'encontrado': info})
+                elif status == 'SEM_CRS':
+                    resultados['sem_crs'].append(caminho)
+                
+            except Exception as e:
+                feedback.reportError(f"Falha crítica no arquivo {caminho}: {str(e)}")
+                resultados['erros'].append({'path': caminho, 'msg': str(e)})
+
+            # Atualiza barra de progresso
+            feedback.setProgress(int(((i + 1) / total_arquivos) * 100))
+
+        # Geração e Escrita do Relatório HTML
+        conteudo_relatorio = self._gerar_conteudo_html(
+            pasta_raiz, epsg_alvo, resultados, total_arquivos
+        )
+        self._escrever_relatorio(caminho_relatorio, conteudo_relatorio)
+
+        feedback.pushInfo(f"Relatório HTML gerado com sucesso em: {caminho_relatorio}")
+
+        return {self.OUTPUT_REPORT: caminho_relatorio}
+
+    # ======================================
+    # MÉTODOS AUXILIARES PRIVADOS
+    # ======================================
+
+    def _listar_arquivos_tiff(self, pasta):
+        """Varre recursivamente a pasta em busca de extensões TIFF."""
+        lista = []
+        for raiz, _, arquivos in os.walk(pasta):
+            for arquivo in arquivos:
+                if arquivo.lower().endswith(('.tif', '.tiff', '.geotiff')):
+                    lista.append(os.path.join(raiz, arquivo))
+        return lista
+
+    def _verificar_epsg_imagem(self, caminho, epsg_alvo):
+        """Abre a imagem via GDAL e valida o EPSG."""
+        dataset = gdal.Open(caminho, gdal.GA_ReadOnly)
+        if not dataset:
+            raise Exception("Não foi possível abrir o arquivo via GDAL.")
+
+        proj_wkt = dataset.GetProjection()
+        dataset = None  # Fecha o arquivo
+
+        if not proj_wkt:
+            return 'SEM_CRS', None
+
+        srs = osr.SpatialReference()
+        srs.ImportFromWkt(proj_wkt)
+        
+        # Tenta recuperar o código EPSG (Authority ID)
+        epsg_encontrado = srs.GetAttrValue("AUTHORITY", 1)
+
+        if epsg_encontrado and int(epsg_encontrado) == epsg_alvo:
+            return 'CORRETO', epsg_encontrado
+        else:
+            return 'DIVERGENTE', epsg_encontrado if epsg_encontrado else "Desconhecido"
+
+    def _gerar_conteudo_html(self, pasta, alvo, res, total):
+        """Formata o relatório final em HTML com estilização moderna."""
+        agora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        
+        qtd_corretos = len(res['corretos'])
+        qtd_divergentes = len(res['divergentes'])
+        qtd_sem_crs = len(res['sem_crs'])
+        qtd_erros = len(res['erros'])
+        
+        taxa_conformidade = (qtd_corretos / total * 100) if total > 0 else 0
+        aprovado = (qtd_divergentes == 0 and qtd_sem_crs == 0 and qtd_erros == 0)
+
+        # Construção das seções de detalhamento
+        secoes_detalhes = []
+
+        if res['divergentes']:
+            linhas_div = "".join([
+                f"<tr><td><code>{html.escape(item['path'])}</code></td>"
+                f"<td><span class='badge badge-warning'>EPSG:{html.escape(str(item['encontrado']))}</span></td></tr>"
+                for item in res['divergentes']
+            ])
+            secoes_detalhes.append(f"""
+            <div class="section-card border-warning">
+                <h3>⚠️ Arquivos com EPSG Divergente ({qtd_divergentes})</h3>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Caminho do Arquivo</th>
+                            <th style="width: 180px;">EPSG Encontrado</th>
+                        </tr>
+                    </thead>
+                    <tbody>{linhas_div}</tbody>
+                </table>
+            </div>
+            """)
+
+        if res['sem_crs']:
+            linhas_sem_crs = "".join([
+                f"<tr><td><code>{html.escape(caminho)}</code></td>"
+                f"<td><span class='badge badge-danger'>Ausente</span></td></tr>"
+                for caminho in res['sem_crs']
+            ])
+            secoes_detalhes.append(f"""
+            <div class="section-card border-danger">
+                <h3>🚫 Arquivos sem Sistema de Coordenadas Definido ({qtd_sem_crs})</h3>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Caminho do Arquivo</th>
+                            <th style="width: 180px;">Status CRS</th>
+                        </tr>
+                    </thead>
+                    <tbody>{linhas_sem_crs}</tbody>
+                </table>
+            </div>
+            """)
+
+        if res['erros']:
+            linhas_erros = "".join([
+                f"<tr><td><code>{html.escape(item['path'])}</code></td>"
+                f"<td class='text-danger'>{html.escape(item['msg'])}</td></tr>"
+                for item in res['erros']
+            ])
+            secoes_detalhes.append(f"""
+            <div class="section-card border-dark">
+                <h3>❌ Erros de Processamento / Leitura ({qtd_erros})</h3>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Caminho do Arquivo</th>
+                            <th>Mensagem de Erro</th>
+                        </tr>
+                    </thead>
+                    <tbody>{linhas_erros}</tbody>
+                </table>
+            </div>
+            """)
+
+        if aprovado:
+            secoes_detalhes.append("""
+            <div class="alert-success">
+                <strong>✓ CONFORMIDADE TOTAL:</strong> Todos os arquivos analisados estão devidamente georreferenciados no sistema de referência esperado.
+            </div>
+            """)
+
+        bloco_detalhes = "\n".join(secoes_detalhes)
+
+        return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Relatório de Auditoria EPSG - CQI</title>
+    <style>
+        :root {{
+            --primary: #1e3a5f;
+            --bg: #f4f6f9;
+            --card-bg: #ffffff;
+            --text: #2c3e50;
+            --muted: #6c757d;
+            --success: #198754;
+            --warning: #d97706;
+            --danger: #dc3545;
+            --border: #e2e8f0;
+        }}
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            background-color: var(--bg);
+            color: var(--text);
+            line-height: 1.6;
+            padding: 30px 20px;
+        }}
+        .container {{
+            max-width: 1100px;
+            margin: 0 auto;
+        }}
+        .header {{
+            background: linear-gradient(135deg, #1e3a5f 0%, #2b5876 100%);
+            color: #ffffff;
+            padding: 28px 32px;
+            border-radius: 10px;
+            margin-bottom: 24px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+        }}
+        .header h1 {{
+            font-size: 1.5rem;
+            font-weight: 600;
+            margin-bottom: 6px;
+        }}
+        .header p {{
+            font-size: 0.92rem;
+            opacity: 0.9;
+        }}
+        .meta-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 16px;
+            background: var(--card-bg);
+            padding: 20px 24px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            margin-bottom: 24px;
+        }}
+        .meta-item span {{
+            display: block;
+            font-size: 0.78rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--muted);
+            font-weight: 600;
+        }}
+        .meta-item strong {{
+            font-size: 0.98rem;
+            word-break: break-all;
+        }}
+        .kpi-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            gap: 16px;
+            margin-bottom: 28px;
+        }}
+        .kpi-card {{
+            background: var(--card-bg);
+            padding: 20px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            text-align: center;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+        }}
+        .kpi-card .value {{
+            font-size: 2rem;
+            font-weight: 700;
+            margin-bottom: 4px;
+        }}
+        .kpi-card .label {{
+            font-size: 0.85rem;
+            color: var(--muted);
+            font-weight: 500;
+        }}
+        .kpi-success .value {{ color: var(--success); }}
+        .kpi-warning .value {{ color: var(--warning); }}
+        .kpi-danger .value {{ color: var(--danger); }}
+        .kpi-primary .value {{ color: var(--primary); }}
+
+        .section-card {{
+            background: var(--card-bg);
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            border-left-width: 5px;
+            padding: 22px 24px;
+            margin-bottom: 22px;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+        }}
+        .border-warning {{ border-left-color: var(--warning); }}
+        .border-danger {{ border-left-color: var(--danger); }}
+        .border-dark {{ border-left-color: #343a40; }}
+
+        .section-card h3 {{
+            font-size: 1.1rem;
+            margin-bottom: 14px;
+            color: var(--text);
+        }}
+        table {{
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.9rem;
+        }}
+        th, td {{
+            text-align: left;
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+        }}
+        th {{
+            background-color: #f8fafc;
+            font-weight: 600;
+            color: var(--muted);
+            font-size: 0.82rem;
+            text-transform: uppercase;
+        }}
+        tr:hover td {{ background-color: #f8fafc; }}
+        code {{
+            font-family: Consolas, Monaco, monospace;
+            font-size: 0.85rem;
+            color: #334155;
+            word-break: break-all;
+        }}
+        .badge {{
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+        }}
+        .badge-warning {{ background: #fef3c7; color: #92400e; }}
+        .badge-danger {{ background: #fee2e2; color: #991b1b; }}
+        .text-danger {{ color: var(--danger); font-weight: 500; }}
+        .alert-success {{
+            background-color: #d1e7dd;
+            color: #0f5132;
+            border: 1px solid #badbcc;
+            padding: 18px 22px;
+            border-radius: 10px;
+            font-size: 1rem;
+        }}
+        .footer {{
+            text-align: center;
+            margin-top: 32px;
+            font-size: 0.82rem;
+            color: var(--muted);
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>Relatório de Auditoria Técnica — Conformidade de EPSG</h1>
+            <p>Controle de Qualidade Integrado (CQI) • Fiscalização Mapeamento SEI / ET-EDGV</p>
+        </div>
+
+        <div class="meta-grid">
+            <div class="meta-item">
+                <span>Data de Execução</span>
+                <strong>{agora}</strong>
+            </div>
+            <div class="meta-item">
+                <span>EPSG Esperado</span>
+                <strong>EPSG:{alvo}</strong>
+            </div>
+            <div class="meta-item">
+                <span>Taxa de Conformidade</span>
+                <strong>{taxa_conformidade:.1f}%</strong>
+            </div>
+            <div class="meta-item">
+                <span>Diretório Analisado</span>
+                <strong>{html.escape(pasta)}</strong>
+            </div>
+        </div>
+
+        <div class="kpi-grid">
+            <div class="kpi-card kpi-primary">
+                <div class="value">{total}</div>
+                <div class="label">Total de Imagens</div>
+            </div>
+            <div class="kpi-card kpi-success">
+                <div class="value">{qtd_corretos}</div>
+                <div class="label">Conformes (Corretos)</div>
+            </div>
+            <div class="kpi-card kpi-warning">
+                <div class="value">{qtd_divergentes}</div>
+                <div class="label">EPSG Divergente</div>
+            </div>
+            <div class="kpi-card kpi-danger">
+                <div class="value">{qtd_sem_crs + qtd_erros}</div>
+                <div class="label">Sem CRS / Erros</div>
+            </div>
+        </div>
+
+        {bloco_detalhes}
+
+        <div class="footer">
+            Gerado automaticamente pelo QGIS Processing Toolbox • Algoritmo: verificacao_epsg_fotos_2
+        </div>
+    </div>
+</body>
+</html>"""
+
+    def _escrever_relatorio(self, caminho, conteudo):
+        """Salva o conteúdo HTML no arquivo físico."""
+        with open(caminho, 'w', encoding='utf-8') as f:
+            f.write(conteudo)
